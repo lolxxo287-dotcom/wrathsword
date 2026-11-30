@@ -15,6 +15,10 @@ commands:
     description: Gives you the Sloth axe
     usage: /sloth
     permission: sloth.give
+  diligence:
+    description: Gives you the Diligence trident
+    usage: /diligence
+    permission: diligence.give
 permissions:
   wrath.give:
     description: Allows giving yourself the Wrath sword
@@ -24,4 +28,7 @@ permissions:
     default: op
   sloth.give:
     description: Allows giving yourself the Sloth axe
+    default: op
+  diligence.give:
+    description: Allows giving yourself the Diligence trident
     default: op
