@@ -256,7 +256,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             sender.sendMessage("Only players can use this command.");
             return true;
         }
-        if (cmd.getName().equalsIgnoreCase("patience")) {
+        if (cmd.getName().equalsIgnoreCase("sinners")) {
+            Map<Integer, ItemStack> leftover = player.getInventory().addItem(
+                    createWrath(), createPatience(), createSloth(), createDiligence());
+            // If the inventory is full, drop whatever didn't fit at your feet
+            leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
+            player.sendMessage(Component.text("You have received all four sinner weapons.", NamedTextColor.DARK_RED));
+        } else if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
         } else if (cmd.getName().equalsIgnoreCase("diligence")) {
