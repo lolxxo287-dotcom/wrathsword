@@ -1,4 +1,4 @@
-package me.wrath;
+ackage me.wrath;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -166,6 +166,17 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
     }
 
+    private void clearCooldowns(UUID id) {
+        cooldowns.remove(id);              // Wrath beam
+        ringCooldowns.remove(id);          // Wrath ring
+        launchCooldowns.remove(id);        // Patience launch
+        dashCooldowns.remove(id);          // Patience dash
+        summonCooldowns.remove(id);        // Sloth summon
+        stunCooldowns.remove(id);          // Sloth stun
+        tridentDashCooldowns.remove(id);   // Diligence dash
+        tridentBuffCooldowns.remove(id);   // Diligence boost
+    }
+
     private ItemStack createDiligence() {
         ItemStack trident = new ItemStack(Material.TRIDENT);
         ItemMeta meta = trident.getItemMeta();
@@ -219,6 +230,28 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("clearcooldowns")) {
+            Player target;
+            if (args.length > 0) {
+                target = getServer().getPlayerExact(args[0]);
+                if (target == null) {
+                    sender.sendMessage(Component.text("Player not found: " + args[0], NamedTextColor.RED));
+                    return true;
+                }
+            } else if (sender instanceof Player self) {
+                target = self;
+            } else {
+                sender.sendMessage("Usage: /clearcooldowns <player>");
+                return true;
+            }
+            clearCooldowns(target.getUniqueId());
+            target.sendMessage(Component.text("Your weapon cooldowns were cleared.", NamedTextColor.GREEN));
+            if (!sender.equals(target)) {
+                sender.sendMessage(Component.text("Cleared weapon cooldowns for " + target.getName() + ".", NamedTextColor.GREEN));
+            }
+            return true;
+        }
+
         if (!(sender instanceof Player player)) {
             sender.sendMessage("Only players can use this command.");
             return true;
