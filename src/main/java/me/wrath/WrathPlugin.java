@@ -80,13 +80,28 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double STUN_RADIUS = 8.0;                // blocks
     private static final int STUN_TICKS = 100;                    // 5 seconds
 
+    // ---- Diligence trident ----
+    private static final double DILIGENCE_DASH_SPEED = 1.0;          // blocks per tick while dashing
+    private static final int DILIGENCE_DASH_TICKS = 400;             // dash lasts 20 seconds
+    private static final long DILIGENCE_DASH_COOLDOWN_MS = 120000;   // 120 seconds (right click)
+    private static final double DILIGENCE_HIT_DAMAGE = 6.0;          // 6 HP = 3 hearts
+    private static final int DILIGENCE_HIT_INTERVAL_TICKS = 10;      // same target can be hit every 10 ticks
+    private static final double DILIGENCE_HIT_RANGE = 2.0;           // how close you must be to hit
+    private static final int DILIGENCE_BUFF_TICKS = 1200;            // Speed 3 + Haste 3 for 60 seconds
+    private static final long DILIGENCE_BUFF_COOLDOWN_MS = 300000;   // 300 seconds (shift + right click)
+
     private NamespacedKey wrathKey;
+    private NamespacedKey diligenceKey;
     private NamespacedKey slothKey;
     private NamespacedKey minionKey;
     private NamespacedKey patienceKey;
     private final Map<UUID, Long> launchCooldowns = new HashMap<>();
     private final Map<UUID, Long> dashCooldowns = new HashMap<>();
     private final Set<UUID> noFall = new HashSet<>();
+    private final Map<UUID, Long> tridentDashCooldowns = new HashMap<>();
+    private final Map<UUID, Long> tridentBuffCooldowns = new HashMap<>();
+    private final Map<UUID, BukkitTask> tridentDashes = new HashMap<>();
+    private final Map<UUID, Boolean> tridentHadFlight = new HashMap<>();
     private final Map<UUID, Long> summonCooldowns = new HashMap<>();
     private final Map<UUID, Long> stunCooldowns = new HashMap<>();
     private final Map<UUID, List<Zombie>> minions = new HashMap<>();
@@ -100,6 +115,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         wrathKey = new NamespacedKey(this, "wrath_sword");
         patienceKey = new NamespacedKey(this, "patience_mace");
         slothKey = new NamespacedKey(this, "sloth_axe");
+        diligenceKey = new NamespacedKey(this, "diligence_trident");
         minionKey = new NamespacedKey(this, "sloth_minion");
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("WrathSword enabled.");
@@ -110,6 +126,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         rings.values().forEach(BukkitTask::cancel);
         rings.clear();
         new ArrayList<>(minions.keySet()).forEach(this::removeMinions);
+        new ArrayList<>(tridentDashes.keySet()).forEach(this::stopTridentDash);
     }
 
     private ItemStack createWrath() {
@@ -147,6 +164,27 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private boolean isPatience(ItemStack item) {
         if (item == null || item.getType() != Material.MACE || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
+    }
+
+    private ItemStack createDiligence() {
+        ItemStack trident = new ItemStack(Material.TRIDENT);
+        ItemMeta meta = trident.getItemMeta();
+        meta.displayName(Component.text("Diligence", NamedTextColor.GOLD)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Right-click: dash where you look", NamedTextColor.YELLOW)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click: Speed 3 and Haste 3", NamedTextColor.YELLOW)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(diligenceKey, PersistentDataType.BYTE, (byte) 1);
+        trident.setItemMeta(meta);
+        return trident;
+    }
+
+    private boolean isDiligence(ItemStack item) {
+        if (item == null || item.getType() != Material.TRIDENT || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(diligenceKey, PersistentDataType.BYTE);
     }
 
     private ItemStack createSloth() {
@@ -188,6 +226,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
+        } else if (cmd.getName().equalsIgnoreCase("diligence")) {
+            player.getInventory().addItem(createDiligence());
+            player.sendMessage(Component.text("You have received Diligence.", NamedTextColor.GOLD));
         } else if (cmd.getName().equalsIgnoreCase("sloth")) {
             player.getInventory().addItem(createSloth());
             player.sendMessage(Component.text("You have received Sloth.", NamedTextColor.DARK_GREEN));
@@ -211,6 +252,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 dash(player);
             } else {
                 launch(player);
+            }
+            return;
+        }
+        if (isDiligence(held)) {
+            event.setCancelled(true); // stops the trident from being thrown
+            if (player.isSneaking()) {
+                tridentBuff(player);
+            } else {
+                startTridentDash(player);
             }
             return;
         }
@@ -249,6 +299,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         dashCooldowns.remove(id);
         summonCooldowns.remove(id);
         stunCooldowns.remove(id);
+        tridentDashCooldowns.remove(id);
+        tridentBuffCooldowns.remove(id);
+        stopTridentDash(id);
         removeMinions(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
@@ -319,6 +372,112 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void sendCooldown(Player player, String ability, long remainingMs) {
         double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
         player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
+    }
+
+    // ---------------- Diligence ----------------
+
+    private void startTridentDash(Player player) {
+        UUID id = player.getUniqueId();
+
+        // Right-clicking again while dashing ends the dash early
+        if (tridentDashes.containsKey(id)) {
+            stopTridentDash(id);
+            player.sendMessage(Component.text("The dash ends.", NamedTextColor.GRAY));
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        Long last = tridentDashCooldowns.get(id);
+        if (last != null && now - last < DILIGENCE_DASH_COOLDOWN_MS) {
+            sendCooldown(player, "Dash", DILIGENCE_DASH_COOLDOWN_MS - (now - last));
+            return;
+        }
+        tridentDashCooldowns.put(id, now);
+
+        // Allow flight during the dash so the server doesn't kick for "flying"
+        tridentHadFlight.put(id, player.getAllowFlight());
+        player.setAllowFlight(true);
+
+        player.getWorld().playSound(player.getLocation(), Sound.ITEM_TRIDENT_RIPTIDE_3, 1.0f, 1.0f);
+        Particle.DustOptions aqua = new Particle.DustOptions(Color.AQUA, 1.4f);
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+            final Map<UUID, Integer> lastHit = new HashMap<>();
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || player.isDead() || ticks >= DILIGENCE_DASH_TICKS) {
+                    stopTridentDash(id);
+                    return;
+                }
+
+                // Move in the direction the player is looking
+                Vector dir = player.getEyeLocation().getDirection().normalize().multiply(DILIGENCE_DASH_SPEED);
+                player.setVelocity(dir);
+                player.setFallDistance(0f);
+
+                Location loc = player.getLocation().add(0, 1, 0);
+                player.getWorld().spawnParticle(Particle.DUST, loc, 6, 0.3, 0.4, 0.3, 0, aqua);
+
+                // Hit anything we run into
+                for (Entity e : player.getNearbyEntities(DILIGENCE_HIT_RANGE, DILIGENCE_HIT_RANGE, DILIGENCE_HIT_RANGE)) {
+                    if (!(e instanceof LivingEntity target) || e instanceof ArmorStand) continue;
+                    String owner = e.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+                    if (owner != null && owner.equals(id.toString())) continue; // don't hit your own zombies
+                    if (e instanceof Player p && p.getGameMode() == GameMode.SPECTATOR) continue;
+
+                    Integer lh = lastHit.get(e.getUniqueId());
+                    if (lh != null && ticks - lh < DILIGENCE_HIT_INTERVAL_TICKS) continue;
+                    lastHit.put(e.getUniqueId(), ticks);
+
+                    target.setNoDamageTicks(0);
+                    target.damage(DILIGENCE_HIT_DAMAGE, player);
+                    target.getWorld().playSound(target.getLocation(), Sound.ENTITY_PLAYER_ATTACK_STRONG, 1.0f, 1.0f);
+                }
+
+                ticks++;
+            }
+        }.runTaskTimer(this, 0L, 1L);
+        tridentDashes.put(id, task);
+    }
+
+    private void stopTridentDash(UUID id) {
+        BukkitTask task = tridentDashes.remove(id);
+        if (task != null) task.cancel();
+        Boolean hadFlight = tridentHadFlight.remove(id);
+
+        Player p = getServer().getPlayer(id);
+        if (p == null) return;
+
+        if (hadFlight != null && !hadFlight
+                && p.getGameMode() != GameMode.CREATIVE && p.getGameMode() != GameMode.SPECTATOR) {
+            p.setFlying(false);
+            p.setAllowFlight(false);
+        }
+
+        // Safe landing after the dash
+        p.setFallDistance(0f);
+        noFall.add(id);
+        getServer().getScheduler().runTaskLater(this, () -> noFall.remove(id), 200L);
+    }
+
+    private void tridentBuff(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = tridentBuffCooldowns.get(id);
+        if (last != null && now - last < DILIGENCE_BUFF_COOLDOWN_MS) {
+            sendCooldown(player, "Boost", DILIGENCE_BUFF_COOLDOWN_MS - (now - last));
+            return;
+        }
+        tridentBuffCooldowns.put(id, now);
+
+        player.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, DILIGENCE_BUFF_TICKS, 2, false, true));
+        player.addPotionEffect(new PotionEffect(PotionEffectType.HASTE, DILIGENCE_BUFF_TICKS, 2, false, true));
+
+        Location loc = player.getLocation();
+        loc.getWorld().spawnParticle(Particle.CLOUD, loc.clone().add(0, 1, 0), 30, 0.5, 0.8, 0.5, 0.05);
+        loc.getWorld().playSound(loc, Sound.BLOCK_BEACON_POWER_SELECT, 1.0f, 1.2f);
     }
 
     // ---------------- Sloth ----------------
