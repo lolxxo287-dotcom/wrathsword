@@ -40,16 +40,18 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     // ---- Beam (right click) ----
     private static final double RANGE = 40.0;
     private static final double DAMAGE = 10.0;       // 10 HP = 5 hearts
-    private static final long COOLDOWN_MS = 1000;    // 1 second between shots
+    private static final long COOLDOWN_MS = 3000;    // 3 seconds between shots
 
     // ---- Ring (shift + right click) ----
     private static final double RING_RADIUS = 3.0;
     private static final double RING_DAMAGE = 2.0;          // 2 HP = 1 heart
     private static final int RING_INTERVAL_TICKS = 2;       // damage every 2 ticks
     private static final int RING_DURATION_TICKS = 200;     // lasts 10 seconds
+    private static final long RING_COOLDOWN_MS = 15000;    // 15 seconds between summons
 
     private NamespacedKey wrathKey;
     private final Map<UUID, Long> cooldowns = new HashMap<>();
+    private final Map<UUID, Long> ringCooldowns = new HashMap<>();
     private final Map<UUID, BukkitTask> rings = new HashMap<>();
 
     @Override
@@ -112,7 +114,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
         long now = System.currentTimeMillis();
         Long last = cooldowns.get(player.getUniqueId());
-        if (last != null && now - last < COOLDOWN_MS) return;
+        if (last != null && now - last < COOLDOWN_MS) {
+            sendCooldown(player, "Beam", COOLDOWN_MS - (now - last));
+            return;
+        }
         cooldowns.put(player.getUniqueId(), now);
 
         fireBeam(player);
@@ -122,8 +127,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
         cooldowns.remove(id);
+        ringCooldowns.remove(id);
         BukkitTask task = rings.remove(id);
         if (task != null) task.cancel();
+    }
+
+    private void sendCooldown(Player player, String ability, long remainingMs) {
+        double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
+        player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
     }
 
     // ---------------- Beam ----------------
@@ -163,6 +174,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             player.sendMessage(Component.text("The ring fades.", NamedTextColor.GRAY));
             return;
         }
+
+        long now = System.currentTimeMillis();
+        Long last = ringCooldowns.get(id);
+        if (last != null && now - last < RING_COOLDOWN_MS) {
+            sendCooldown(player, "Ring", RING_COOLDOWN_MS - (now - last));
+            return;
+        }
+        ringCooldowns.put(id, now);
 
         player.getWorld().playSound(player.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.5f);
         Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.5f);
