@@ -19,6 +19,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
@@ -32,6 +33,8 @@ import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
 
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.Map;
 import java.util.UUID;
 
@@ -40,21 +43,31 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     // ---- Beam (right click) ----
     private static final double RANGE = 40.0;
     private static final double DAMAGE = 10.0;       // 10 HP = 5 hearts
-    private static final long COOLDOWN_MS = 1000;    // 1 second between shots
+    private static final long COOLDOWN_MS = 3000;    // 3 seconds between shots
 
     // ---- Ring (shift + right click) ----
     private static final double RING_RADIUS = 3.0;
     private static final double RING_DAMAGE = 2.0;          // 2 HP = 1 heart
     private static final int RING_INTERVAL_TICKS = 2;       // damage every 2 ticks
     private static final int RING_DURATION_TICKS = 200;     // lasts 10 seconds
+    private static final long RING_COOLDOWN_MS = 15000;    // 15 seconds between summons
+
+    // ---- Patience mace (right click) ----
+    private static final double LAUNCH_VELOCITY = 1.8;         // upward launch strength
+    private static final long LAUNCH_COOLDOWN_MS = 10000;      // 10 seconds
 
     private NamespacedKey wrathKey;
+    private NamespacedKey patienceKey;
+    private final Map<UUID, Long> launchCooldowns = new HashMap<>();
+    private final Set<UUID> noFall = new HashSet<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
+    private final Map<UUID, Long> ringCooldowns = new HashMap<>();
     private final Map<UUID, BukkitTask> rings = new HashMap<>();
 
     @Override
     public void onEnable() {
         wrathKey = new NamespacedKey(this, "wrath_sword");
+        patienceKey = new NamespacedKey(this, "patience_mace");
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("WrathSword enabled.");
     }
@@ -81,6 +94,25 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         return sword;
     }
 
+    private ItemStack createPatience() {
+        ItemStack mace = new ItemStack(Material.MACE);
+        ItemMeta meta = mace.getItemMeta();
+        meta.displayName(Component.text("Patience", NamedTextColor.AQUA)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Right-click: launch yourself into the air", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(patienceKey, PersistentDataType.BYTE, (byte) 1);
+        mace.setItemMeta(meta);
+        return mace;
+    }
+
+    private boolean isPatience(ItemStack item) {
+        if (item == null || item.getType() != Material.MACE || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
+    }
+
     private boolean isWrath(ItemStack item) {
         if (item == null || item.getType() != Material.NETHERITE_SWORD || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(wrathKey, PersistentDataType.BYTE);
@@ -92,8 +124,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             sender.sendMessage("Only players can use this command.");
             return true;
         }
-        player.getInventory().addItem(createWrath());
-        player.sendMessage(Component.text("You have received Wrath.", NamedTextColor.RED));
+        if (cmd.getName().equalsIgnoreCase("patience")) {
+            player.getInventory().addItem(createPatience());
+            player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
+        } else {
+            player.getInventory().addItem(createWrath());
+            player.sendMessage(Component.text("You have received Wrath.", NamedTextColor.RED));
+        }
         return true;
     }
 
@@ -103,7 +140,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (event.getAction() != Action.RIGHT_CLICK_AIR && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
 
         Player player = event.getPlayer();
-        if (!isWrath(player.getInventory().getItemInMainHand())) return;
+        ItemStack held = player.getInventory().getItemInMainHand();
+
+        if (isPatience(held)) {
+            launch(player);
+            return;
+        }
+        if (!isWrath(held)) return;
 
         if (player.isSneaking()) {
             toggleRing(player);
@@ -112,7 +155,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
         long now = System.currentTimeMillis();
         Long last = cooldowns.get(player.getUniqueId());
-        if (last != null && now - last < COOLDOWN_MS) return;
+        if (last != null && now - last < COOLDOWN_MS) {
+            sendCooldown(player, "Beam", COOLDOWN_MS - (now - last));
+            return;
+        }
         cooldowns.put(player.getUniqueId(), now);
 
         fireBeam(player);
@@ -122,8 +168,48 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
         cooldowns.remove(id);
+        ringCooldowns.remove(id);
+        launchCooldowns.remove(id);
+        noFall.remove(id);
         BukkitTask task = rings.remove(id);
         if (task != null) task.cancel();
+    }
+
+    // ---------------- Patience ----------------
+
+    private void launch(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = launchCooldowns.get(id);
+        if (last != null && now - last < LAUNCH_COOLDOWN_MS) {
+            sendCooldown(player, "Launch", LAUNCH_COOLDOWN_MS - (now - last));
+            return;
+        }
+        launchCooldowns.put(id, now);
+
+        player.setFallDistance(0f);
+        player.setVelocity(player.getVelocity().setY(LAUNCH_VELOCITY));
+
+        // Safe landing from the launch: cancel the next fall damage (expires after 10s)
+        noFall.add(id);
+        getServer().getScheduler().runTaskLater(this, () -> noFall.remove(id), 200L);
+
+        Location loc = player.getLocation();
+        loc.getWorld().spawnParticle(Particle.CLOUD, loc, 30, 0.4, 0.1, 0.4, 0.05);
+        loc.getWorld().playSound(loc, Sound.ENTITY_BREEZE_JUMP, 1.0f, 1.0f);
+    }
+
+    @EventHandler
+    public void onFall(EntityDamageEvent event) {
+        if (event.getCause() != EntityDamageEvent.DamageCause.FALL) return;
+        if (event.getEntity() instanceof Player p && noFall.remove(p.getUniqueId())) {
+            event.setCancelled(true);
+        }
+    }
+
+    private void sendCooldown(Player player, String ability, long remainingMs) {
+        double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
+        player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
     }
 
     // ---------------- Beam ----------------
@@ -163,6 +249,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             player.sendMessage(Component.text("The ring fades.", NamedTextColor.GRAY));
             return;
         }
+
+        long now = System.currentTimeMillis();
+        Long last = ringCooldowns.get(id);
+        if (last != null && now - last < RING_COOLDOWN_MS) {
+            sendCooldown(player, "Ring", RING_COOLDOWN_MS - (now - last));
+            return;
+        }
+        ringCooldowns.put(id, now);
 
         player.getWorld().playSound(player.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.5f);
         Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.5f);
