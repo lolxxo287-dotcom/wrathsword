@@ -38,6 +38,7 @@ import java.util.Set;
 import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
+import org.bukkit.World;
 import java.util.UUID;
 import org.bukkit.GameMode;
 import org.bukkit.entity.Monster;
@@ -90,7 +91,20 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int DILIGENCE_BUFF_TICKS = 1200;            // Speed 3 + Haste 3 for 60 seconds
     private static final long DILIGENCE_BUFF_COOLDOWN_MS = 300000;   // 300 seconds (shift + right click)
 
+    // ---- Envy spear ----
+    private static final double ENVY_EXPLOSION_DAMAGE = 14.0;         // 14 HP = 7 hearts
+    private static final double ENVY_EXPLOSION_RADIUS = 3.0;          // blocks around the hit target
+    private static final long ENVY_EXPLOSION_COOLDOWN_MS = 100000;    // 100 seconds (on hit)
+    private static final double ENVY_CURSE_RANGE = 30.0;              // how far you can target (shift + right click)
+    private static final int ENVY_CURSE_TICKS = 200;                  // Slowness 3 + Wither 4 for 10 seconds
+    private static final long ENVY_CURSE_COOLDOWN_MS = 30000;         // 30 seconds
+
     private NamespacedKey wrathKey;
+    private NamespacedKey envyKey;
+    private Material envyMaterial = Material.TRIDENT;   // becomes a Netherite Spear on servers that have spears
+    private boolean inEnvyExplosion = false;
+    private final Map<UUID, Long> envyCooldowns = new HashMap<>();
+    private final Map<UUID, Long> curseCooldowns = new HashMap<>();
     private NamespacedKey diligenceKey;
     private NamespacedKey slothKey;
     private NamespacedKey minionKey;
@@ -116,6 +130,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         patienceKey = new NamespacedKey(this, "patience_mace");
         slothKey = new NamespacedKey(this, "sloth_axe");
         diligenceKey = new NamespacedKey(this, "diligence_trident");
+        envyKey = new NamespacedKey(this, "envy_spear");
+        Material spear = Material.matchMaterial("NETHERITE_SPEAR");
+        envyMaterial = spear != null ? spear : Material.TRIDENT;
         minionKey = new NamespacedKey(this, "sloth_minion");
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("WrathSword enabled.");
@@ -166,6 +183,27 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
     }
 
+    private ItemStack createEnvy() {
+        ItemStack spear = new ItemStack(envyMaterial);
+        ItemMeta meta = spear.getItemMeta();
+        meta.displayName(Component.text("Envy", NamedTextColor.DARK_PURPLE)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Hit an enemy: cause an explosion", NamedTextColor.LIGHT_PURPLE)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click: curse what you look at", NamedTextColor.LIGHT_PURPLE)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(envyKey, PersistentDataType.BYTE, (byte) 1);
+        spear.setItemMeta(meta);
+        return spear;
+    }
+
+    private boolean isEnvy(ItemStack item) {
+        if (item == null || item.getType() != envyMaterial || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(envyKey, PersistentDataType.BYTE);
+    }
+
     private void clearCooldowns(UUID id) {
         cooldowns.remove(id);              // Wrath beam
         ringCooldowns.remove(id);          // Wrath ring
@@ -175,6 +213,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         stunCooldowns.remove(id);          // Sloth stun
         tridentDashCooldowns.remove(id);   // Diligence dash
         tridentBuffCooldowns.remove(id);   // Diligence boost
+        envyCooldowns.remove(id);          // Envy explosion
+        curseCooldowns.remove(id);         // Envy curse
     }
 
     private ItemStack createDiligence() {
@@ -258,13 +298,16 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("sinners")) {
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(
-                    createWrath(), createPatience(), createSloth(), createDiligence());
+                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy());
             // If the inventory is full, drop whatever didn't fit at your feet
             leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
-            player.sendMessage(Component.text("You have received all four sinner weapons.", NamedTextColor.DARK_RED));
+            player.sendMessage(Component.text("You have received all five sinner weapons.", NamedTextColor.DARK_RED));
         } else if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
+        } else if (cmd.getName().equalsIgnoreCase("envy")) {
+            player.getInventory().addItem(createEnvy());
+            player.sendMessage(Component.text("You have received Envy.", NamedTextColor.DARK_PURPLE));
         } else if (cmd.getName().equalsIgnoreCase("diligence")) {
             player.getInventory().addItem(createDiligence());
             player.sendMessage(Component.text("You have received Diligence.", NamedTextColor.GOLD));
@@ -291,6 +334,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 dash(player);
             } else {
                 launch(player);
+            }
+            return;
+        }
+        if (isEnvy(held)) {
+            event.setCancelled(true); // stops a trident from being thrown
+            if (player.isSneaking()) {
+                curse(player);
             }
             return;
         }
@@ -340,6 +390,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         stunCooldowns.remove(id);
         tridentDashCooldowns.remove(id);
         tridentBuffCooldowns.remove(id);
+        envyCooldowns.remove(id);
+        curseCooldowns.remove(id);
         stopTridentDash(id);
         removeMinions(id);
         noFall.remove(id);
@@ -411,6 +463,86 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void sendCooldown(Player player, String ability, long remainingMs) {
         double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
         player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
+    }
+
+    // ---------------- Envy ----------------
+
+    @EventHandler(ignoreCancelled = true)
+    public void onEnvyHit(EntityDamageByEntityEvent event) {
+        if (inEnvyExplosion) return;
+        if (!(event.getDamager() instanceof Player player)) return;
+        if (!(event.getEntity() instanceof LivingEntity victim) || victim instanceof ArmorStand) return;
+        if (!isEnvy(player.getInventory().getItemInMainHand())) return;
+
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = envyCooldowns.get(id);
+        if (last != null && now - last < ENVY_EXPLOSION_COOLDOWN_MS) {
+            sendCooldown(player, "Explosion", ENVY_EXPLOSION_COOLDOWN_MS - (now - last));
+            return;
+        }
+        envyCooldowns.put(id, now);
+
+        Location hitLoc = victim.getLocation().add(0, 1, 0);
+        getServer().getScheduler().runTaskLater(this, () -> envyExplode(player, hitLoc), 1L);
+    }
+
+    private void envyExplode(Player player, Location loc) {
+        World world = loc.getWorld();
+        world.spawnParticle(Particle.EXPLOSION_EMITTER, loc, 1);
+        world.playSound(loc, Sound.ENTITY_GENERIC_EXPLODE, 1.5f, 1.0f);
+
+        UUID id = player.getUniqueId();
+        inEnvyExplosion = true;
+        try {
+            for (Entity e : world.getNearbyEntities(loc, ENVY_EXPLOSION_RADIUS, ENVY_EXPLOSION_RADIUS, ENVY_EXPLOSION_RADIUS)) {
+                if (!(e instanceof LivingEntity target) || e instanceof ArmorStand || e.equals(player)) continue;
+                if (e.getLocation().add(0, 1, 0).distanceSquared(loc) > ENVY_EXPLOSION_RADIUS * ENVY_EXPLOSION_RADIUS) continue;
+                String owner = e.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+                if (owner != null && owner.equals(id.toString())) continue; // don't blow up your own zombies
+                if (e instanceof Player p && p.getGameMode() == GameMode.SPECTATOR) continue;
+
+                target.setNoDamageTicks(0);
+                target.damage(ENVY_EXPLOSION_DAMAGE, player);
+            }
+        } finally {
+            inEnvyExplosion = false;
+        }
+    }
+
+    private void curse(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = curseCooldowns.get(id);
+        if (last != null && now - last < ENVY_CURSE_COOLDOWN_MS) {
+            sendCooldown(player, "Curse", ENVY_CURSE_COOLDOWN_MS - (now - last));
+            return;
+        }
+
+        Location eye = player.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+        RayTraceResult result = player.getWorld().rayTraceEntities(
+                eye, dir, ENVY_CURSE_RANGE, 0.5,
+                e -> e instanceof LivingEntity && !e.equals(player) && !(e instanceof ArmorStand));
+
+        if (result == null || !(result.getHitEntity() instanceof LivingEntity target)) {
+            player.sendActionBar(Component.text("No target in sight", NamedTextColor.GRAY));
+            return;
+        }
+        curseCooldowns.put(id, now);
+
+        target.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, ENVY_CURSE_TICKS, 2, false, true));
+        target.addPotionEffect(new PotionEffect(PotionEffectType.WITHER, ENVY_CURSE_TICKS, 3, false, true));
+
+        // Draw a dark purple line from you to the target
+        Particle.DustOptions purple = new Particle.DustOptions(Color.fromRGB(90, 0, 130), 1.4f);
+        double dist = eye.distance(target.getLocation().add(0, 1, 0));
+        for (double d = 1.0; d <= dist; d += 0.5) {
+            Location point = eye.clone().add(dir.clone().multiply(d));
+            player.getWorld().spawnParticle(Particle.DUST, point, 1, 0, 0, 0, 0, purple);
+        }
+        target.getWorld().spawnParticle(Particle.DUST, target.getLocation().add(0, 1, 0), 25, 0.4, 0.6, 0.4, 0, purple);
+        target.getWorld().playSound(target.getLocation(), Sound.ENTITY_WITHER_AMBIENT, 0.8f, 1.2f);
     }
 
     // ---------------- Diligence ----------------
