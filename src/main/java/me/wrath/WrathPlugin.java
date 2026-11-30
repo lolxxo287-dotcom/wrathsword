@@ -39,6 +39,10 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 import org.bukkit.World;
+import java.util.LinkedHashSet;
+import org.bukkit.entity.Item;
+import org.bukkit.event.entity.EntityShootBowEvent;
+import org.bukkit.inventory.meta.CrossbowMeta;
 import java.util.UUID;
 import org.bukkit.GameMode;
 import org.bukkit.entity.Monster;
@@ -91,6 +95,23 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int DILIGENCE_BUFF_TICKS = 1200;            // Speed 3 + Haste 3 for 60 seconds
     private static final long DILIGENCE_BUFF_COOLDOWN_MS = 300000;   // 300 seconds (shift + right click)
 
+    // ---- Gluttony crossbow ----
+    private static final double GLUTTONY_BEAM_RANGE = 40.0;            // blocks
+    private static final double GLUTTONY_BEAM_DAMAGE = 10.0;           // 10 HP = 5 hearts
+    private static final double GLUTTONY_BEAM_WIDTH = 1.75;            // how far around the beam it hits
+    private static final long GLUTTONY_BEAM_COOLDOWN_MS = 70000;       // 70 seconds (right click)
+    private static final double GLUTTONY_DISARM_RANGE = 30.0;          // blocks
+    private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
+
+    // ---- Greed crossbow ----
+    private static final double GREED_BEAM_DAMAGE = 10.0;          // 10 HP = 5 hearts
+    private static final double GREED_BEAM_RANGE = 50.0;           // blocks
+    private static final double GREED_BEAM_THICKNESS = 1.5;        // how wide the beam is
+    private static final long GREED_BEAM_COOLDOWN_MS = 70000;      // 70 seconds (right click)
+    private static final double GREED_DISARM_RANGE = 40.0;         // shift + right click targeting range
+    private static final long GREED_DISARM_COOLDOWN_MS = 20000;    // 20 seconds (shift + right click)
+    private static final int GREED_PICKUP_DELAY_TICKS = 60;        // dropped item can't be picked up for 3 seconds
+
     // ---- Charity shield ----
     private static final int CHARITY_ABSORPTION_AMP = 6;   // Absorption 7 (amplifier is level - 1)
     private static final int CHARITY_RESISTANCE_AMP = 1;   // Resistance 2
@@ -106,6 +127,12 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private NamespacedKey wrathKey;
     private NamespacedKey envyKey;
     private NamespacedKey charityKey;
+    private NamespacedKey greedKey;
+    private final Map<UUID, Long> greedCooldowns = new HashMap<>();
+    private final Map<UUID, Long> greedDisarmCooldowns = new HashMap<>();
+    private NamespacedKey gluttonyKey;
+    private final Map<UUID, Long> gluttonyBeamCooldowns = new HashMap<>();
+    private final Map<UUID, Long> gluttonyDisarmCooldowns = new HashMap<>();
     private final Set<UUID> charityActive = new HashSet<>();
     private Material envyMaterial = Material.TRIDENT;   // becomes a Netherite Spear on servers that have spears
     private boolean inEnvyExplosion = false;
@@ -140,6 +167,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         Material spear = Material.matchMaterial("NETHERITE_SPEAR");
         envyMaterial = spear != null ? spear : Material.TRIDENT;
         charityKey = new NamespacedKey(this, "charity_shield");
+        greedKey = new NamespacedKey(this, "greed_crossbow");
+        gluttonyKey = new NamespacedKey(this, "gluttony_crossbow");
         getServer().getScheduler().runTaskTimer(this, this::tickCharity, 5L, 5L);
         minionKey = new NamespacedKey(this, "sloth_minion");
         getServer().getPluginManager().registerEvents(this, this);
@@ -192,6 +221,27 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
     }
 
+    private ItemStack createGreed() {
+        ItemStack crossbow = new ItemStack(Material.CROSSBOW);
+        ItemMeta meta = crossbow.getItemMeta();
+        meta.displayName(Component.text("Greed", NamedTextColor.GOLD)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Loaded + right-click: fire a thick golden beam", NamedTextColor.YELLOW)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Loaded + shift + right-click: make a player drop their item", NamedTextColor.YELLOW)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(greedKey, PersistentDataType.BYTE, (byte) 1);
+        crossbow.setItemMeta(meta);
+        return crossbow;
+    }
+
+    private boolean isGreed(ItemStack item) {
+        if (item == null || item.getType() != Material.CROSSBOW || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(greedKey, PersistentDataType.BYTE);
+    }
+
     private ItemStack createCharity() {
         ItemStack shield = new ItemStack(Material.SHIELD);
         ItemMeta meta = shield.getItemMeta();
@@ -209,6 +259,36 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private boolean isCharity(ItemStack item) {
         if (item == null || item.getType() != Material.SHIELD || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(charityKey, PersistentDataType.BYTE);
+    }
+
+    private ItemStack createGluttony() {
+        ItemStack crossbow = new ItemStack(Material.CROSSBOW);
+        ItemMeta meta = crossbow.getItemMeta();
+        meta.displayName(Component.text("Gluttony", NamedTextColor.YELLOW)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Right-click (loaded): fire a thick beam", NamedTextColor.GOLD)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click (loaded): disarm a player", NamedTextColor.GOLD)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(gluttonyKey, PersistentDataType.BYTE, (byte) 1);
+        crossbow.setItemMeta(meta);
+        return crossbow;
+    }
+
+    private boolean isGluttony(ItemStack item) {
+        if (item == null || item.getType() != Material.CROSSBOW || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(gluttonyKey, PersistentDataType.BYTE);
+    }
+
+    private boolean isLoadedWithArrow(ItemStack crossbow) {
+        if (!(crossbow.getItemMeta() instanceof CrossbowMeta cm) || !cm.hasChargedProjectiles()) return false;
+        for (ItemStack projectile : cm.getChargedProjectiles()) {
+            Material m = projectile.getType();
+            if (m == Material.ARROW || m == Material.SPECTRAL_ARROW || m == Material.TIPPED_ARROW) return true;
+        }
+        return false;
     }
 
     private ItemStack createEnvy() {
@@ -243,6 +323,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         tridentBuffCooldowns.remove(id);   // Diligence boost
         envyCooldowns.remove(id);          // Envy explosion
         curseCooldowns.remove(id);         // Envy curse
+        greedCooldowns.remove(id);         // Greed beam
+        greedDisarmCooldowns.remove(id);   // Greed disarm
+        gluttonyBeamCooldowns.remove(id);  // Gluttony beam
+        gluttonyDisarmCooldowns.remove(id); // Gluttony disarm
     }
 
     private ItemStack createDiligence() {
@@ -326,13 +410,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("sinners")) {
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(
-                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity());
+                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed());
             // If the inventory is full, drop whatever didn't fit at your feet
             leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
-            player.sendMessage(Component.text("You have received all six sinner weapons.", NamedTextColor.DARK_RED));
+            player.sendMessage(Component.text("You have received all eight sinner weapons.", NamedTextColor.DARK_RED));
         } else if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
+        } else if (cmd.getName().equalsIgnoreCase("gluttony")) {
+            player.getInventory().addItem(createGluttony());
+            player.sendMessage(Component.text("You have received Gluttony.", NamedTextColor.YELLOW));
+        } else if (cmd.getName().equalsIgnoreCase("greed")) {
+            player.getInventory().addItem(createGreed());
+            player.sendMessage(Component.text("You have received Greed.", NamedTextColor.GOLD));
         } else if (cmd.getName().equalsIgnoreCase("charity")) {
             player.getInventory().addItem(createCharity());
             player.sendMessage(Component.text("You have received Charity.", NamedTextColor.WHITE));
@@ -365,6 +455,28 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 dash(player);
             } else {
                 launch(player);
+            }
+            return;
+        }
+        if (isGreed(held)) {
+            // Only take over the click when the crossbow is loaded; otherwise let it load normally
+            if (isLoadedWithArrow(held)) {
+                event.setCancelled(true); // stops the normal arrow from firing
+                if (player.isSneaking()) {
+                    greedDisarm(player);
+                } else {
+                    greedBeam(player);
+                }
+            }
+            return;
+        }
+        if (isGluttony(held)) {
+            if (!isLoadedWithArrow(held)) return;   // not loaded: let the player load it normally
+            event.setCancelled(true);               // loaded: stop the normal arrow shot
+            if (player.isSneaking()) {
+                gluttonyDisarm(player, held);
+            } else {
+                fireGluttonyBeam(player, held);
             }
             return;
         }
@@ -424,8 +536,12 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         envyCooldowns.remove(id);
         curseCooldowns.remove(id);
         stopTridentDash(id);
+        gluttonyBeamCooldowns.remove(id);
+        gluttonyDisarmCooldowns.remove(id);
         charityActive.remove(id);
         removeCharity(event.getPlayer());
+        greedCooldowns.remove(id);
+        greedDisarmCooldowns.remove(id);
         removeMinions(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
@@ -496,6 +612,212 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void sendCooldown(Player player, String ability, long remainingMs) {
         double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
         player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
+    }
+
+    // ---------------- Gluttony ----------------
+
+    @EventHandler
+    public void onGluttonyShoot(EntityShootBowEvent event) {
+        ItemStack bow = event.getBow();
+        if (bow != null && isGluttony(bow)) {
+            event.setCancelled(true); // Gluttony never fires normal arrows
+        }
+    }
+
+    private void consumeArrow(Player player, ItemStack crossbow) {
+        CrossbowMeta cm = (CrossbowMeta) crossbow.getItemMeta();
+        cm.setChargedProjectiles(null);
+        crossbow.setItemMeta(cm);
+        player.getInventory().setItemInMainHand(crossbow);
+    }
+
+    private void fireGluttonyBeam(Player player, ItemStack crossbow) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = gluttonyBeamCooldowns.get(id);
+        if (last != null && now - last < GLUTTONY_BEAM_COOLDOWN_MS) {
+            sendCooldown(player, "Beam", GLUTTONY_BEAM_COOLDOWN_MS - (now - last));
+            return;
+        }
+        gluttonyBeamCooldowns.put(id, now);
+        consumeArrow(player, crossbow);
+
+        World world = player.getWorld();
+        Location eye = player.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+
+        // The beam stops at the first block in the way
+        double length = GLUTTONY_BEAM_RANGE;
+        RayTraceResult blockHit = world.rayTraceBlocks(eye, dir, GLUTTONY_BEAM_RANGE, FluidCollisionMode.NEVER, true);
+        if (blockHit != null) {
+            length = blockHit.getHitPosition().distance(eye.toVector());
+        }
+
+        // Thick beam of particles
+        Particle.DustOptions orange = new Particle.DustOptions(Color.ORANGE, 2.5f);
+        for (double d = 0.5; d <= length; d += 0.5) {
+            Location point = eye.clone().add(dir.clone().multiply(d));
+            world.spawnParticle(Particle.DUST, point, 3, 0.35, 0.35, 0.35, 0, orange);
+        }
+
+        // Find everything in and around the beam
+        Set<UUID> seen = new HashSet<>();
+        List<LivingEntity> targets = new ArrayList<>();
+        double r = GLUTTONY_BEAM_WIDTH;
+        for (double d = 0.0; d <= length + 1.0; d += 1.0) {
+            Location point = eye.clone().add(dir.clone().multiply(Math.min(d, length)));
+            for (Entity e : world.getNearbyEntities(point, r, r, r)) {
+                if (!(e instanceof LivingEntity target) || e instanceof ArmorStand || e.equals(player)) continue;
+                if (e instanceof Player p && p.getGameMode() == GameMode.SPECTATOR) continue;
+                String owner = e.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+                if (owner != null && owner.equals(id.toString())) continue; // don't hit your own zombies
+                if (seen.add(e.getUniqueId())) targets.add(target);
+            }
+        }
+
+        for (LivingEntity target : targets) {
+            target.setNoDamageTicks(0);
+            target.damage(GLUTTONY_BEAM_DAMAGE, player);
+        }
+
+        world.playSound(eye, Sound.ENTITY_WARDEN_SONIC_BOOM, 1.0f, 1.2f);
+    }
+
+    private void gluttonyDisarm(Player player, ItemStack crossbow) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = gluttonyDisarmCooldowns.get(id);
+        if (last != null && now - last < GLUTTONY_DISARM_COOLDOWN_MS) {
+            sendCooldown(player, "Disarm", GLUTTONY_DISARM_COOLDOWN_MS - (now - last));
+            return;
+        }
+
+        Location eye = player.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+        RayTraceResult result = player.getWorld().rayTraceEntities(
+                eye, dir, GLUTTONY_DISARM_RANGE, 0.5,
+                e -> e instanceof Player p && !p.equals(player) && p.getGameMode() != GameMode.SPECTATOR);
+
+        if (result == null || !(result.getHitEntity() instanceof Player target)) {
+            player.sendActionBar(Component.text("No player in sight", NamedTextColor.GRAY));
+            return;
+        }
+
+        ItemStack held = target.getInventory().getItemInMainHand();
+        if (held == null || held.getType() == Material.AIR) {
+            player.sendActionBar(Component.text("They aren't holding anything", NamedTextColor.GRAY));
+            return;
+        }
+
+        gluttonyDisarmCooldowns.put(id, now);
+        consumeArrow(player, crossbow);
+
+        // Throw their held item out in front of them
+        target.getInventory().setItemInMainHand(null);
+        Location dropLoc = target.getEyeLocation();
+        org.bukkit.entity.Item dropped = target.getWorld().dropItem(dropLoc, held);
+        dropped.setVelocity(dropLoc.getDirection().multiply(0.3));
+        dropped.setPickupDelay(40); // 2 seconds before anyone can pick it up
+
+        target.getWorld().playSound(target.getLocation(), Sound.ENTITY_ITEM_BREAK, 1.0f, 0.8f);
+        target.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 20, 0.4, 0.6, 0.4, 0.1);
+        target.sendMessage(Component.text("Gluttony forced you to drop your item!", NamedTextColor.YELLOW));
+    }
+
+    // ---------------- Greed ----------------
+
+    private void unloadGreed(Player player) {
+        ItemStack item = player.getInventory().getItemInMainHand();
+        if (item.getItemMeta() instanceof CrossbowMeta cm) {
+            cm.setChargedProjectiles(null);
+            item.setItemMeta(cm);
+            player.getInventory().setItemInMainHand(item);
+        }
+    }
+
+    private void greedBeam(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = greedCooldowns.get(id);
+        if (last != null && now - last < GREED_BEAM_COOLDOWN_MS) {
+            sendCooldown(player, "Beam", GREED_BEAM_COOLDOWN_MS - (now - last));
+            return;
+        }
+        greedCooldowns.put(id, now);
+        unloadGreed(player); // uses up the arrow
+
+        World world = player.getWorld();
+        Location eye = player.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+
+        // The beam stops at the first solid block
+        RayTraceResult blockHit = world.rayTraceBlocks(eye, dir, GREED_BEAM_RANGE, FluidCollisionMode.NEVER, true);
+        double length = blockHit != null ? blockHit.getHitPosition().distance(eye.toVector()) : GREED_BEAM_RANGE;
+
+        // Collect everything along the beam
+        double t = GREED_BEAM_THICKNESS;
+        Set<LivingEntity> targets = new LinkedHashSet<>();
+        for (double d = 0; d <= length; d += 1.0) {
+            Location point = eye.clone().add(dir.clone().multiply(d));
+            for (Entity e : world.getNearbyEntities(point, t, t, t)) {
+                if (!(e instanceof LivingEntity le) || e instanceof ArmorStand || e.equals(player)) continue;
+                String owner = e.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+                if (owner != null && owner.equals(id.toString())) continue; // don't hit your own zombies
+                if (e instanceof Player p && p.getGameMode() == GameMode.SPECTATOR) continue;
+                targets.add(le);
+            }
+        }
+        for (LivingEntity target : targets) {
+            target.setNoDamageTicks(0);
+            target.damage(GREED_BEAM_DAMAGE, player);
+        }
+
+        // Thick golden beam
+        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(255, 200, 0), 2.0f);
+        for (double d = 1.0; d <= length; d += 0.5) {
+            Location point = eye.clone().add(dir.clone().multiply(d));
+            world.spawnParticle(Particle.DUST, point, 6, 0.3, 0.3, 0.3, 0, gold);
+        }
+        world.playSound(eye, Sound.ENTITY_WARDEN_SONIC_BOOM, 1.0f, 1.4f);
+    }
+
+    private void greedDisarm(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = greedDisarmCooldowns.get(id);
+        if (last != null && now - last < GREED_DISARM_COOLDOWN_MS) {
+            sendCooldown(player, "Disarm", GREED_DISARM_COOLDOWN_MS - (now - last));
+            return;
+        }
+
+        Location eye = player.getEyeLocation();
+        RayTraceResult result = player.getWorld().rayTraceEntities(
+                eye, eye.getDirection().normalize(), GREED_DISARM_RANGE, 0.5,
+                e -> e instanceof Player p && !p.equals(player) && p.getGameMode() != GameMode.SPECTATOR);
+
+        if (result == null || !(result.getHitEntity() instanceof Player target)) {
+            player.sendActionBar(Component.text("No player in sight", NamedTextColor.GRAY));
+            return;
+        }
+
+        ItemStack held = target.getInventory().getItemInMainHand();
+        if (held == null || held.getType().isAir()) {
+            player.sendActionBar(Component.text("They aren't holding anything", NamedTextColor.GRAY));
+            return;
+        }
+
+        greedDisarmCooldowns.put(id, now);
+        unloadGreed(player); // uses up the arrow
+
+        target.getInventory().setItemInMainHand(null);
+        Item dropped = target.getWorld().dropItem(target.getEyeLocation(), held);
+        dropped.setVelocity(target.getEyeLocation().getDirection().multiply(0.3));
+        dropped.setPickupDelay(GREED_PICKUP_DELAY_TICKS);
+
+        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(255, 200, 0), 1.5f);
+        target.getWorld().spawnParticle(Particle.DUST, target.getLocation().add(0, 1, 0), 25, 0.4, 0.6, 0.4, 0, gold);
+        target.getWorld().playSound(target.getLocation(), Sound.ENTITY_ITEM_BREAK, 1.0f, 0.8f);
+        target.sendMessage(Component.text("Greed made you drop your item!", NamedTextColor.GOLD));
     }
 
     // ---------------- Charity ----------------
