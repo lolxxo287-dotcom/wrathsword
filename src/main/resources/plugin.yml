@@ -11,10 +11,17 @@ commands:
     description: Gives you the Patience mace
     usage: /patience
     permission: patience.give
+  sloth:
+    description: Gives you the Sloth axe
+    usage: /sloth
+    permission: sloth.give
 permissions:
   wrath.give:
     description: Allows giving yourself the Wrath sword
     default: op
   patience.give:
     description: Allows giving yourself the Patience mace
+    default: op
+  sloth.give:
+    description: Allows giving yourself the Sloth axe
     default: op
