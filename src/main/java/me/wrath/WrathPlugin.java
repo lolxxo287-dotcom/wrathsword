@@ -47,8 +47,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     // ---- Ring (shift + right click) ----
     private static final double RING_RADIUS = 3.0;
-    private static final double RING_DAMAGE = 2.0;          // 2 HP = 1 heart
-    private static final int RING_INTERVAL_TICKS = 2;       // damage every 2 ticks
+    private static final double RING_DAMAGE = 4.0;                // 4 HP = 2 hearts
+    private static final int RING_INTERVAL_TICKS = 2;             // how often the ring updates (particles)
+    private static final int RING_DAMAGE_INTERVAL_TICKS = 10;     // damage every 10 ticks
     private static final int RING_DURATION_TICKS = 200;     // lasts 10 seconds
     private static final long RING_COOLDOWN_MS = 15000;    // 15 seconds between summons
 
@@ -56,9 +57,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double LAUNCH_VELOCITY = 1.8;         // upward launch strength
     private static final long LAUNCH_COOLDOWN_MS = 10000;      // 10 seconds
 
+    // ---- Patience mace (shift + right click) ----
+    private static final double DASH_VELOCITY = 2.0;           // forward launch strength
+    private static final double DASH_LIFT = 0.4;               // small upward boost
+    private static final long DASH_COOLDOWN_MS = 10000;        // 10 seconds
+
     private NamespacedKey wrathKey;
     private NamespacedKey patienceKey;
     private final Map<UUID, Long> launchCooldowns = new HashMap<>();
+    private final Map<UUID, Long> dashCooldowns = new HashMap<>();
     private final Set<UUID> noFall = new HashSet<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<UUID, Long> ringCooldowns = new HashMap<>();
@@ -102,6 +109,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 .decoration(TextDecoration.ITALIC, false));
         meta.lore(java.util.List.of(
                 Component.text("Right-click: launch yourself into the air", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click: launch yourself forward", NamedTextColor.GRAY)
                         .decoration(TextDecoration.ITALIC, false)));
         meta.getPersistentDataContainer().set(patienceKey, PersistentDataType.BYTE, (byte) 1);
         mace.setItemMeta(meta);
@@ -143,7 +152,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         ItemStack held = player.getInventory().getItemInMainHand();
 
         if (isPatience(held)) {
-            launch(player);
+            if (player.isSneaking()) {
+                dash(player);
+            } else {
+                launch(player);
+            }
             return;
         }
         if (!isWrath(held)) return;
@@ -170,6 +183,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         cooldowns.remove(id);
         ringCooldowns.remove(id);
         launchCooldowns.remove(id);
+        dashCooldowns.remove(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
         if (task != null) task.cancel();
@@ -199,106 +213,24 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         loc.getWorld().playSound(loc, Sound.ENTITY_BREEZE_JUMP, 1.0f, 1.0f);
     }
 
-    @EventHandler
-    public void onFall(EntityDamageEvent event) {
-        if (event.getCause() != EntityDamageEvent.DamageCause.FALL) return;
-        if (event.getEntity() instanceof Player p && noFall.remove(p.getUniqueId())) {
-            event.setCancelled(true);
-        }
-    }
-
-    private void sendCooldown(Player player, String ability, long remainingMs) {
-        double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
-        player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
-    }
-
-    // ---------------- Beam ----------------
-
-    private void fireBeam(Player player) {
-        Location eye = player.getEyeLocation();
-        Vector dir = eye.getDirection().normalize();
-
-        RayTraceResult result = player.getWorld().rayTrace(
-                eye, dir, RANGE, FluidCollisionMode.NEVER, true, 0.3,
-                e -> e instanceof LivingEntity && !e.equals(player));
-
-        double length = RANGE;
-        if (result != null) {
-            length = result.getHitPosition().distance(eye.toVector());
-            if (result.getHitEntity() instanceof LivingEntity target) {
-                target.damage(DAMAGE, player);
-            }
-        }
-
-        Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.6f);
-        for (double d = 1.0; d <= length; d += 0.25) {
-            Location point = eye.clone().add(dir.clone().multiply(d));
-            player.getWorld().spawnParticle(Particle.DUST, point, 1, 0, 0, 0, 0, red);
-        }
-
-        player.getWorld().playSound(eye, Sound.ENTITY_BLAZE_SHOOT, 1.0f, 0.7f);
-    }
-
-    // ---------------- Ring ----------------
-
-    private void toggleRing(Player player) {
+    private void dash(Player player) {
         UUID id = player.getUniqueId();
-        BukkitTask existing = rings.remove(id);
-        if (existing != null) {
-            existing.cancel();
-            player.sendMessage(Component.text("The ring fades.", NamedTextColor.GRAY));
-            return;
-        }
-
         long now = System.currentTimeMillis();
-        Long last = ringCooldowns.get(id);
-        if (last != null && now - last < RING_COOLDOWN_MS) {
-            sendCooldown(player, "Ring", RING_COOLDOWN_MS - (now - last));
+        Long last = dashCooldowns.get(id);
+        if (last != null && now - last < DASH_COOLDOWN_MS) {
+            sendCooldown(player, "Dash", DASH_COOLDOWN_MS - (now - last));
             return;
         }
-        ringCooldowns.put(id, now);
+        dashCooldowns.put(id, now);
 
-        player.getWorld().playSound(player.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.5f);
-        Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.5f);
+        // Fly in the direction you're looking, flattened so it stays a forward dash
+        Vector dir = player.getEyeLocation().getDirection().setY(0);
+        if (dir.lengthSquared() < 0.0001) {
+            dir = new Vector(0, 0, 1);
+        }
+        dir.normalize().multiply(DASH_VELOCITY).setY(DASH_LIFT);
 
-        BukkitTask task = new BukkitRunnable() {
-            int ticks = 0;
+        player.setFallDistance(0f);
+        player.setVelocity(dir);
 
-            @Override
-            public void run() {
-                if (!player.isOnline() || player.isDead()
-                        || !isWrath(player.getInventory().getItemInMainHand())
-                        || ticks >= RING_DURATION_TICKS) {
-                    rings.remove(id);
-                    cancel();
-                    return;
-                }
-
-                Location center = player.getLocation();
-
-                // Draw a spinning ring that follows the player
-                double spin = ticks * 0.15;
-                int points = 32;
-                for (int i = 0; i < points; i++) {
-                    double angle = spin + (2 * Math.PI * i / points);
-                    double x = Math.cos(angle) * RING_RADIUS;
-                    double z = Math.sin(angle) * RING_RADIUS;
-                    Location p = center.clone().add(x, 1.0, z);
-                    center.getWorld().spawnParticle(Particle.DUST, p, 1, 0, 0, 0, 0, red);
-                }
-
-                // Damage everything inside the ring
-                for (Entity e : player.getNearbyEntities(RING_RADIUS, RING_RADIUS, RING_RADIUS)) {
-                    if (!(e instanceof LivingEntity target) || e instanceof ArmorStand) continue;
-                    if (target.getLocation().distanceSquared(center) > RING_RADIUS * RING_RADIUS) continue;
-                    target.setNoDamageTicks(0); // allow hits every 2 ticks
-                    target.damage(RING_DAMAGE, player);
-                }
-
-                ticks += RING_INTERVAL_TICKS;
-            }
-        }.runTaskTimer(this, 0L, RING_INTERVAL_TICKS);
-
-        rings.put(id, task);
-    }
-}
+        // Safe landing from the dash: cancel the next fall damage (expires after 10s)
