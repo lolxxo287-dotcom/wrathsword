@@ -36,7 +36,18 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import org.bukkit.GameMode;
+import org.bukkit.entity.Monster;
+import org.bukkit.entity.Zombie;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
+import org.bukkit.inventory.EntityEquipment;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 
 public class WrathPlugin extends JavaPlugin implements Listener {
 
@@ -62,11 +73,24 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double DASH_LIFT = 0.4;               // small upward boost
     private static final long DASH_COOLDOWN_MS = 10000;        // 10 seconds
 
+    // ---- Sloth axe ----
+    private static final long SLOTH_SUMMON_COOLDOWN_MS = 60000;   // 60 seconds (right click)
+    private static final int SLOTH_MINION_LIFETIME_TICKS = 600;   // zombies last 30 seconds
+    private static final long STUN_COOLDOWN_MS = 30000;           // 30 seconds (shift + right click)
+    private static final double STUN_RADIUS = 8.0;                // blocks
+    private static final int STUN_TICKS = 100;                    // 5 seconds
+
     private NamespacedKey wrathKey;
+    private NamespacedKey slothKey;
+    private NamespacedKey minionKey;
     private NamespacedKey patienceKey;
     private final Map<UUID, Long> launchCooldowns = new HashMap<>();
     private final Map<UUID, Long> dashCooldowns = new HashMap<>();
     private final Set<UUID> noFall = new HashSet<>();
+    private final Map<UUID, Long> summonCooldowns = new HashMap<>();
+    private final Map<UUID, Long> stunCooldowns = new HashMap<>();
+    private final Map<UUID, List<Zombie>> minions = new HashMap<>();
+    private final Map<UUID, BukkitTask> minionTasks = new HashMap<>();
     private final Map<UUID, Long> cooldowns = new HashMap<>();
     private final Map<UUID, Long> ringCooldowns = new HashMap<>();
     private final Map<UUID, BukkitTask> rings = new HashMap<>();
@@ -75,6 +99,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public void onEnable() {
         wrathKey = new NamespacedKey(this, "wrath_sword");
         patienceKey = new NamespacedKey(this, "patience_mace");
+        slothKey = new NamespacedKey(this, "sloth_axe");
+        minionKey = new NamespacedKey(this, "sloth_minion");
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("WrathSword enabled.");
     }
@@ -83,6 +109,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public void onDisable() {
         rings.values().forEach(BukkitTask::cancel);
         rings.clear();
+        new ArrayList<>(minions.keySet()).forEach(this::removeMinions);
     }
 
     private ItemStack createWrath() {
@@ -122,6 +149,31 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
     }
 
+    private ItemStack createSloth() {
+        ItemStack axe = new ItemStack(Material.NETHERITE_AXE);
+        ItemMeta meta = axe.getItemMeta();
+        meta.displayName(Component.text("Sloth", NamedTextColor.DARK_GREEN)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Right-click: summon 3 netherite zombies", NamedTextColor.GREEN)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click: stun everything nearby", NamedTextColor.GREEN)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(slothKey, PersistentDataType.BYTE, (byte) 1);
+        axe.setItemMeta(meta);
+        return axe;
+    }
+
+    private boolean isSloth(ItemStack item) {
+        if (item == null || item.getType() != Material.NETHERITE_AXE || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(slothKey, PersistentDataType.BYTE);
+    }
+
+    private boolean isMinion(Entity e) {
+        return e.getPersistentDataContainer().has(minionKey, PersistentDataType.STRING);
+    }
+
     private boolean isWrath(ItemStack item) {
         if (item == null || item.getType() != Material.NETHERITE_SWORD || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(wrathKey, PersistentDataType.BYTE);
@@ -136,6 +188,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
+        } else if (cmd.getName().equalsIgnoreCase("sloth")) {
+            player.getInventory().addItem(createSloth());
+            player.sendMessage(Component.text("You have received Sloth.", NamedTextColor.DARK_GREEN));
         } else {
             player.getInventory().addItem(createWrath());
             player.sendMessage(Component.text("You have received Wrath.", NamedTextColor.RED));
@@ -156,6 +211,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 dash(player);
             } else {
                 launch(player);
+            }
+            return;
+        }
+        if (isSloth(held)) {
+            if (player.isSneaking()) {
+                stun(player);
+            } else {
+                summonZombies(player);
             }
             return;
         }
@@ -184,6 +247,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         ringCooldowns.remove(id);
         launchCooldowns.remove(id);
         dashCooldowns.remove(id);
+        summonCooldowns.remove(id);
+        stunCooldowns.remove(id);
+        removeMinions(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
         if (task != null) task.cancel();
@@ -253,6 +319,162 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void sendCooldown(Player player, String ability, long remainingMs) {
         double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
         player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
+    }
+
+    // ---------------- Sloth ----------------
+
+    private void summonZombies(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = summonCooldowns.get(id);
+        if (last != null && now - last < SLOTH_SUMMON_COOLDOWN_MS) {
+            sendCooldown(player, "Summon", SLOTH_SUMMON_COOLDOWN_MS - (now - last));
+            return;
+        }
+        summonCooldowns.put(id, now);
+
+        removeMinions(id); // clear any leftovers from an earlier summon
+
+        List<Zombie> list = new ArrayList<>();
+        Location base = player.getLocation();
+        for (int i = 0; i < 3; i++) {
+            double angle = 2 * Math.PI * i / 3;
+            Location spawn = base.clone().add(Math.cos(angle) * 2, 0, Math.sin(angle) * 2);
+            Zombie zombie = base.getWorld().spawn(spawn, Zombie.class, z -> {
+                z.setBaby(false);
+                z.setCanPickupItems(false);
+                z.customName(Component.text("Sloth's Minion", NamedTextColor.DARK_GREEN));
+                z.setCustomNameVisible(false);
+                z.getPersistentDataContainer().set(minionKey, PersistentDataType.STRING, id.toString());
+
+                EntityEquipment eq = z.getEquipment();
+                eq.setHelmet(new ItemStack(Material.NETHERITE_HELMET));
+                eq.setChestplate(new ItemStack(Material.NETHERITE_CHESTPLATE));
+                eq.setLeggings(new ItemStack(Material.NETHERITE_LEGGINGS));
+                eq.setBoots(new ItemStack(Material.NETHERITE_BOOTS));
+                eq.setItemInMainHand(new ItemStack(Material.NETHERITE_SWORD));
+                eq.setHelmetDropChance(0f);
+                eq.setChestplateDropChance(0f);
+                eq.setLeggingsDropChance(0f);
+                eq.setBootsDropChance(0f);
+                eq.setItemInMainHandDropChance(0f);
+            });
+            list.add(zombie);
+            base.getWorld().spawnParticle(Particle.CLOUD, spawn.clone().add(0, 1, 0), 15, 0.3, 0.5, 0.3, 0.02);
+        }
+        base.getWorld().playSound(base, Sound.ENTITY_ZOMBIE_VILLAGER_CONVERTED, 1.0f, 0.8f);
+        minions.put(id, list);
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                ticks += 20;
+                if (!player.isOnline() || ticks >= SLOTH_MINION_LIFETIME_TICKS) {
+                    removeMinions(id);
+                    return;
+                }
+                for (Zombie z : list) {
+                    if (!z.isValid()) continue;
+                    if (z.getTarget() != null && !z.getTarget().isDead()) continue;
+
+                    LivingEntity best = null;
+                    double bestDist = Double.MAX_VALUE;
+                    for (Entity e : z.getNearbyEntities(16, 8, 16)) {
+                        if (!(e instanceof LivingEntity le) || e.equals(player)
+                                || e instanceof ArmorStand || isMinion(e)) continue;
+                        if (!(e instanceof Monster) && !(e instanceof Player)) continue;
+                        if (e instanceof Player p
+                                && (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR)) continue;
+                        double d = e.getLocation().distanceSquared(z.getLocation());
+                        if (d < bestDist) {
+                            bestDist = d;
+                            best = le;
+                        }
+                    }
+                    if (best != null) z.setTarget(best);
+                }
+            }
+        }.runTaskTimer(this, 20L, 20L);
+        minionTasks.put(id, task);
+    }
+
+    private void removeMinions(UUID id) {
+        BukkitTask task = minionTasks.remove(id);
+        if (task != null) task.cancel();
+        List<Zombie> list = minions.remove(id);
+        if (list == null) return;
+        for (Zombie z : list) {
+            if (z.isValid()) {
+                z.getWorld().spawnParticle(Particle.POOF, z.getLocation().add(0, 1, 0), 15, 0.3, 0.5, 0.3, 0.02);
+                z.remove();
+            }
+        }
+    }
+
+    private void stun(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = stunCooldowns.get(id);
+        if (last != null && now - last < STUN_COOLDOWN_MS) {
+            sendCooldown(player, "Stun", STUN_COOLDOWN_MS - (now - last));
+            return;
+        }
+        stunCooldowns.put(id, now);
+
+        Location center = player.getLocation();
+        for (Entity e : player.getNearbyEntities(STUN_RADIUS, STUN_RADIUS, STUN_RADIUS)) {
+            if (!(e instanceof LivingEntity target) || e instanceof ArmorStand || isMinion(e)) continue;
+            if (target.getLocation().distanceSquared(center) > STUN_RADIUS * STUN_RADIUS) continue;
+
+            // Can't move or jump
+            target.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, STUN_TICKS, 255, false, true));
+            target.addPotionEffect(new PotionEffect(PotionEffectType.JUMP_BOOST, STUN_TICKS, 128, false, false));
+
+            // Mobs also lose their AI so they can't attack or move
+            if (!(target instanceof Player) && target.hasAI()) {
+                target.setAI(false);
+                getServer().getScheduler().runTaskLater(this, () -> {
+                    if (target.isValid()) target.setAI(true);
+                }, STUN_TICKS);
+            }
+            target.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 20, 0.4, 0.6, 0.4, 0.1);
+        }
+
+        // Shockwave ring
+        Particle.DustOptions green = new Particle.DustOptions(Color.GREEN, 1.5f);
+        for (int i = 0; i < 48; i++) {
+            double angle = 2 * Math.PI * i / 48;
+            Location p = center.clone().add(Math.cos(angle) * STUN_RADIUS, 0.2, Math.sin(angle) * STUN_RADIUS);
+            center.getWorld().spawnParticle(Particle.DUST, p, 1, 0, 0, 0, 0, green);
+        }
+        center.getWorld().playSound(center, Sound.ENTITY_IRON_GOLEM_DAMAGE, 1.2f, 0.6f);
+    }
+
+    @EventHandler
+    public void onMinionTarget(EntityTargetLivingEntityEvent event) {
+        if (!(event.getTarget() instanceof Player p)) return;
+        String owner = event.getEntity().getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+        if (owner != null && owner.equals(p.getUniqueId().toString())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onMinionDamage(EntityDamageByEntityEvent event) {
+        String owner = event.getDamager().getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+        if (owner != null && owner.equals(event.getEntity().getUniqueId().toString())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onMinionDeath(EntityDeathEvent event) {
+        if (isMinion(event.getEntity())) {
+            event.getDrops().clear();
+            event.setDroppedExp(0);
+        }
     }
 
     // ---------------- Beam ----------------
