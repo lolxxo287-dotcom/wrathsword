@@ -1,0 +1,13 @@
+name: WrathSword
+version: 1.0
+main: me.wrath.WrathPlugin
+api-version: "1.21"
+commands:
+  wrath:
+    description: Gives you the Wrath sword
+    usage: /wrath
+    permission: wrath.give
+permissions:
+  wrath.give:
+    description: Allows giving yourself the Wrath sword
+    default: op
