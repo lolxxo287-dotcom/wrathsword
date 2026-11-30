@@ -1,4 +1,4 @@
-ackage me.wrath;
+package me.wrath;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
