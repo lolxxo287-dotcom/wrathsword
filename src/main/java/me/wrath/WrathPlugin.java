@@ -12,6 +12,8 @@ import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.ArmorStand;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -24,6 +26,8 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitRunnable;
+import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
 
@@ -33,18 +37,32 @@ import java.util.UUID;
 
 public class WrathPlugin extends JavaPlugin implements Listener {
 
+    // ---- Beam (right click) ----
     private static final double RANGE = 40.0;
     private static final double DAMAGE = 10.0;       // 10 HP = 5 hearts
     private static final long COOLDOWN_MS = 1000;    // 1 second between shots
 
+    // ---- Ring (shift + right click) ----
+    private static final double RING_RADIUS = 3.0;
+    private static final double RING_DAMAGE = 2.0;          // 2 HP = 1 heart
+    private static final int RING_INTERVAL_TICKS = 2;       // damage every 2 ticks
+    private static final int RING_DURATION_TICKS = 200;     // lasts 10 seconds
+
     private NamespacedKey wrathKey;
     private final Map<UUID, Long> cooldowns = new HashMap<>();
+    private final Map<UUID, BukkitTask> rings = new HashMap<>();
 
     @Override
     public void onEnable() {
         wrathKey = new NamespacedKey(this, "wrath_sword");
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("WrathSword enabled.");
+    }
+
+    @Override
+    public void onDisable() {
+        rings.values().forEach(BukkitTask::cancel);
+        rings.clear();
     }
 
     private ItemStack createWrath() {
@@ -54,7 +72,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
         meta.lore(java.util.List.of(
-                Component.text("Right-click to fire a beam of rage", NamedTextColor.RED)
+                Component.text("Right-click: fire a beam of rage", NamedTextColor.RED)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click: summon a ring of wrath", NamedTextColor.RED)
                         .decoration(TextDecoration.ITALIC, false)));
         meta.getPersistentDataContainer().set(wrathKey, PersistentDataType.BYTE, (byte) 1);
         sword.setItemMeta(meta);
@@ -85,6 +105,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         Player player = event.getPlayer();
         if (!isWrath(player.getInventory().getItemInMainHand())) return;
 
+        if (player.isSneaking()) {
+            toggleRing(player);
+            return;
+        }
+
         long now = System.currentTimeMillis();
         Long last = cooldowns.get(player.getUniqueId());
         if (last != null && now - last < COOLDOWN_MS) return;
@@ -95,8 +120,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        cooldowns.remove(event.getPlayer().getUniqueId());
+        UUID id = event.getPlayer().getUniqueId();
+        cooldowns.remove(id);
+        BukkitTask task = rings.remove(id);
+        if (task != null) task.cancel();
     }
+
+    // ---------------- Beam ----------------
 
     private void fireBeam(Player player) {
         Location eye = player.getEyeLocation();
@@ -121,5 +151,60 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
 
         player.getWorld().playSound(eye, Sound.ENTITY_BLAZE_SHOOT, 1.0f, 0.7f);
+    }
+
+    // ---------------- Ring ----------------
+
+    private void toggleRing(Player player) {
+        UUID id = player.getUniqueId();
+        BukkitTask existing = rings.remove(id);
+        if (existing != null) {
+            existing.cancel();
+            player.sendMessage(Component.text("The ring fades.", NamedTextColor.GRAY));
+            return;
+        }
+
+        player.getWorld().playSound(player.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.5f);
+        Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.5f);
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || player.isDead()
+                        || !isWrath(player.getInventory().getItemInMainHand())
+                        || ticks >= RING_DURATION_TICKS) {
+                    rings.remove(id);
+                    cancel();
+                    return;
+                }
+
+                Location center = player.getLocation();
+
+                // Draw a spinning ring that follows the player
+                double spin = ticks * 0.15;
+                int points = 32;
+                for (int i = 0; i < points; i++) {
+                    double angle = spin + (2 * Math.PI * i / points);
+                    double x = Math.cos(angle) * RING_RADIUS;
+                    double z = Math.sin(angle) * RING_RADIUS;
+                    Location p = center.clone().add(x, 1.0, z);
+                    center.getWorld().spawnParticle(Particle.DUST, p, 1, 0, 0, 0, 0, red);
+                }
+
+                // Damage everything inside the ring
+                for (Entity e : player.getNearbyEntities(RING_RADIUS, RING_RADIUS, RING_RADIUS)) {
+                    if (!(e instanceof LivingEntity target) || e instanceof ArmorStand) continue;
+                    if (target.getLocation().distanceSquared(center) > RING_RADIUS * RING_RADIUS) continue;
+                    target.setNoDamageTicks(0); // allow hits every 2 ticks
+                    target.damage(RING_DAMAGE, player);
+                }
+
+                ticks += RING_INTERVAL_TICKS;
+            }
+        }.runTaskTimer(this, 0L, RING_INTERVAL_TICKS);
+
+        rings.put(id, task);
     }
 }
