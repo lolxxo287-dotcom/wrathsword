@@ -43,6 +43,14 @@ commands:
     description: Gives you the Dogs fishing rod
     usage: /dogs
     permission: dogs.give
+  events:
+    description: Builds a trial arena for a weapon
+    usage: /events <weapon|stop>
+    permission: events.run
+  announce:
+    description: Announces a message to the whole server
+    usage: /announce <message>
+    permission: announce.use
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -94,4 +102,10 @@ permissions:
     default: op
   dogs.give:
     description: Allows giving yourself the Dogs rod
+    default: op
+  events.run:
+    description: Allows starting and stopping weapon events
+    default: op
+  announce.use:
+    description: Allows using /announce
     default: op
