@@ -39,6 +39,10 @@ commands:
     description: Gives you the Pride helmet
     usage: /pride
     permission: pride.give
+  dogs:
+    description: Gives you the Dogs fishing rod
+    usage: /dogs
+    permission: dogs.give
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -87,4 +91,7 @@ permissions:
     default: op
   pride.give:
     description: Allows giving yourself the Pride helmet
+    default: op
+  dogs.give:
+    description: Allows giving yourself the Dogs rod
     default: op
