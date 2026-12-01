@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.bukkit.World;
 import org.bukkit.entity.Wolf;
+import org.bukkit.entity.Mob;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.title.Title;
 import org.bukkit.block.Block;
@@ -115,11 +116,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
     // ---- Events (/events) ----
-    private static final int ARENA_RADIUS = 12;
-    private static final int EVENT_WAVES = 3;
-    private static final int WAVE_FIRST_SIZE = 6;              // enemies in wave 1
-    private static final int WAVE_SIZE_GROWTH = 4;             // extra enemies each wave
-    private static final int WAVE_DELAY_SECONDS = 6;           // pause between waves
+    private static final int ARENA_RADIUS = 20;                // arena is 41 blocks across
+    private static final int ARENA_WALL_HEIGHT = 8;            // wall height at the edge
+    private static final double ARENA_DOME_SLOPE = 0.3;        // how fast the roof rises toward the middle
+    private static final int ARENA_SNAPSHOT_TOP = 16;          // how high above the floor the arena is saved/restored
+    private static final int BUILD_COLUMNS_PER_TICK = 100;     // builds in pieces so the server doesn't lag
+    private static final int RESTORE_STATES_PER_TICK = 500;
+    private static final int EVENT_WAVES = 5;
+    private static final int WAVE_FIRST_SIZE = 10;             // enemies in wave 1
+    private static final int WAVE_SIZE_GROWTH = 5;             // extra enemies each wave
+    private static final int WAVE_DELAY_SECONDS = 8;           // pause between waves
+    private static final int FINAL_WAVE_RAVAGERS = 2;          // extra heavy hitters in the last wave
+    private static final Set<EntityType> ARMORABLE_MOBS = Set.of(
+            EntityType.HUSK, EntityType.VINDICATOR, EntityType.PILLAGER, EntityType.WITHER_SKELETON);
     private static final int ARENA_RESTORE_DELAY_TICKS = 600;  // arena collapses 30 seconds after someone claims
     private static final List<String> EVENT_WEAPONS = List.of(
             "wrath", "patience", "sloth", "diligence", "envy",
@@ -205,6 +214,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         boolean ended = false;
         boolean restored = false;
         BukkitTask task;
+        BukkitTask buildTask;
+        UUID starterId;
     }
 
     private ArenaEvent activeEvent = null;
@@ -273,7 +284,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         new ArrayList<>(tridentDashes.keySet()).forEach(this::stopTridentDash);
         getServer().getOnlinePlayers().forEach(this::removeCharity);
         getServer().getOnlinePlayers().forEach(this::removePride);
-        if (activeEvent != null) restoreArena(activeEvent);
+        if (activeEvent != null) restoreArenaNow(activeEvent);
     }
 
     private ItemStack createWrath() {
@@ -1059,22 +1070,147 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         ev.name = key.substring(0, 1).toUpperCase() + key.substring(1);
         ev.theme = theme;
         ev.reward = reward;
+        ev.starterId = starter.getUniqueId();
         Location loc = starter.getLocation();
         ev.world = loc.getWorld();
         ev.cx = loc.getBlockX();
         ev.cz = loc.getBlockZ();
         ev.cy = loc.getBlockY() - 1;
-
-        buildArena(ev);
         activeEvent = ev;
 
-        // The pedestal is built where you stood, so step aside
-        starter.teleport(new Location(ev.world, ev.cx + 5.5, ev.cy + 1, ev.cz + 0.5, 90f, 0f));
+        int R = ARENA_RADIUS;
+        List<int[]> columns = new ArrayList<>();
+        for (int dx = -R; dx <= R; dx++) {
+            for (int dz = -R; dz <= R; dz++) {
+                if (dx * dx + dz * dz <= R * R) columns.add(new int[]{dx, dz});
+            }
+        }
 
-        getServer().broadcast(Component.text(starter.getName(), NamedTextColor.WHITE)
-                .append(Component.text(" has awakened the trial of ", theme.color()))
-                .append(Component.text(ev.name, theme.color()).decoration(TextDecoration.BOLD, true))
-                .append(Component.text("! Clear every wave to claim it.", theme.color())));
+        starter.sendMessage(Component.text("Building the arena...", theme.color()));
+
+        // Build a slice at a time so the server doesn't freeze
+        ev.buildTask = new BukkitRunnable() {
+            int index = 0;
+
+            @Override
+            public void run() {
+                int end = Math.min(index + BUILD_COLUMNS_PER_TICK, columns.size());
+                for (; index < end; index++) {
+                    buildColumn(ev, columns.get(index)[0], columns.get(index)[1]);
+                }
+                if (index >= columns.size()) {
+                    cancel();
+                    finishBuild(ev);
+                }
+            }
+        }.runTaskTimer(this, 0L, 1L);
+    }
+
+    private void buildColumn(ArenaEvent ev, int dx, int dz) {
+        World w = ev.world;
+        Theme t = ev.theme;
+        double dist = Math.sqrt(dx * dx + dz * dz);
+        int x = ev.cx + dx;
+        int z = ev.cz + dz;
+
+        // Remember what was here so it can be restored later
+        for (int y = ev.cy - 3; y <= ev.cy + ARENA_SNAPSHOT_TOP; y++) {
+            ev.saved.add(w.getBlockAt(x, y, z).getState());
+        }
+
+        // Domed roof: lowest at the wall, highest in the middle
+        int roofY = ev.cy + ARENA_WALL_HEIGHT + 1 + (int) Math.round((ARENA_RADIUS - dist) * ARENA_DOME_SLOPE);
+
+        // Fill gaps under the floor
+        for (int y = ev.cy - 3; y < ev.cy; y++) {
+            Block b = w.getBlockAt(x, y, z);
+            if (!b.getType().isSolid()) b.setType(t.floor(), false);
+        }
+        // Floor: checkered, with two decorative rings
+        boolean ring = (dist >= 8.5 && dist <= 9.5) || (dist >= 13.5 && dist <= 14.5);
+        Material floor = ring ? t.pillar() : (((dx + dz) & 1) == 0 ? t.floor() : t.floorAlt());
+        w.getBlockAt(x, ev.cy, z).setType(floor, false);
+
+        // Clear the space inside
+        for (int y = ev.cy + 1; y < roofY; y++) {
+            w.getBlockAt(x, y, z).setType(Material.AIR, false);
+        }
+        // Outer wall with glowing windows
+        if (dist > ARENA_RADIUS - 1.2) {
+            for (int y = ev.cy + 1; y < roofY; y++) {
+                boolean lit = y == ev.cy + 4 && Math.floorMod(dx + dz, 4) == 0;
+                w.getBlockAt(x, y, z).setType(lit ? t.light() : t.wall(), false);
+            }
+        }
+        // Roof, with lights set into it
+        boolean roofLight = Math.floorMod(dx, 5) == 0 && Math.floorMod(dz, 5) == 0;
+        w.getBlockAt(x, roofY, z).setType(roofLight ? t.light() : t.wall(), false);
+    }
+
+    private void finishBuild(ArenaEvent ev) {
+        if (ev.restored) return;
+        World w = ev.world;
+        Theme t = ev.theme;
+
+        // Eight pillars holding up the roof
+        int[][] spots = {{12, 0}, {-12, 0}, {0, 12}, {0, -12}, {8, 8}, {8, -8}, {-8, 8}, {-8, -8}};
+        for (int[] c : spots) {
+            double dist = Math.hypot(c[0], c[1]);
+            int roofY = ev.cy + ARENA_WALL_HEIGHT + 1 + (int) Math.round((ARENA_RADIUS - dist) * ARENA_DOME_SLOPE);
+            for (int y = ev.cy + 1; y < roofY; y++) {
+                w.getBlockAt(ev.cx + c[0], y, ev.cz + c[1]).setType(y == ev.cy + 5 ? t.light() : t.pillar(), false);
+            }
+        }
+
+        // Three-tier pedestal
+        for (int dx = -3; dx <= 3; dx++) {              // tier 1: 7x7
+            for (int dz = -3; dz <= 3; dz++) {
+                protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 1, ev.cz + dz), t.wall());
+            }
+        }
+        for (int dx = -2; dx <= 2; dx++) {              // tier 2: 5x5
+            for (int dz = -2; dz <= 2; dz++) {
+                protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 2, ev.cz + dz), t.floorAlt());
+            }
+        }
+        for (int dx = -1; dx <= 1; dx++) {              // tier 3: 3x3
+            for (int dz = -1; dz <= 1; dz++) {
+                protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 3, ev.cz + dz), t.wall());
+            }
+        }
+        // Four lit corner posts
+        int[][] posts = {{3, 3}, {3, -3}, {-3, 3}, {-3, -3}};
+        for (int[] c : posts) {
+            for (int y = ev.cy + 2; y <= ev.cy + 4; y++) {
+                protectSet(ev, w.getBlockAt(ev.cx + c[0], y, ev.cz + c[1]), t.pillar());
+            }
+            protectSet(ev, w.getBlockAt(ev.cx + c[0], ev.cy + 5, ev.cz + c[1]), t.light());
+        }
+        // The locked block on top
+        Block top = w.getBlockAt(ev.cx, ev.cy + 4, ev.cz);
+        protectSet(ev, top, Material.BEDROCK);
+        ev.pedestalTop = top;
+
+        // The weapon floating above the pedestal, shown larger
+        Location displayLoc = new Location(w, ev.cx + 0.5, ev.cy + 5.8, ev.cz + 0.5);
+        ev.display = w.spawn(displayLoc, ItemDisplay.class, d -> {
+            d.setItemStack(ev.reward);
+            d.setBillboard(Display.Billboard.VERTICAL);
+            d.setGlowing(true);
+            d.setTransformation(new org.bukkit.util.Transformation(
+                    new org.joml.Vector3f(), new org.joml.Quaternionf(),
+                    new org.joml.Vector3f(2f, 2f, 2f), new org.joml.Quaternionf()));
+        });
+
+        // Step the starter off the pedestal and begin
+        Player starter = getServer().getPlayer(ev.starterId);
+        if (starter != null) {
+            starter.teleport(new Location(w, ev.cx + 8.5, ev.cy + 1, ev.cz + 0.5, 90f, 0f));
+        }
+        getServer().broadcast(Component.text(starter != null ? starter.getName() : "Someone", NamedTextColor.WHITE)
+                .append(Component.text(" has awakened the trial of ", t.color()))
+                .append(Component.text(ev.name, t.color()).decoration(TextDecoration.BOLD, true))
+                .append(Component.text("! Clear all " + EVENT_WAVES + " waves to claim it.", t.color())));
 
         ev.task = new BukkitRunnable() {
             @Override
@@ -1084,73 +1220,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }.runTaskTimer(this, 40L, 20L);
     }
 
-    private void buildArena(ArenaEvent ev) {
-        World w = ev.world;
-        Theme t = ev.theme;
-        int R = ARENA_RADIUS;
-
-        for (int dx = -R; dx <= R; dx++) {
-            for (int dz = -R; dz <= R; dz++) {
-                double dist = Math.sqrt(dx * dx + dz * dz);
-                if (dist > R) continue;
-                int x = ev.cx + dx;
-                int z = ev.cz + dz;
-
-                // Remember what was here so it can be restored later
-                for (int y = ev.cy - 3; y <= ev.cy + 9; y++) {
-                    ev.saved.add(w.getBlockAt(x, y, z).getState());
-                }
-
-                // Fill gaps under the floor
-                for (int y = ev.cy - 3; y < ev.cy; y++) {
-                    Block b = w.getBlockAt(x, y, z);
-                    if (!b.getType().isSolid()) b.setType(t.floor(), false);
-                }
-                // Checkered floor
-                w.getBlockAt(x, ev.cy, z).setType(((dx + dz) & 1) == 0 ? t.floor() : t.floorAlt(), false);
-                // Clear the space above
-                for (int y = ev.cy + 1; y <= ev.cy + 9; y++) {
-                    w.getBlockAt(x, y, z).setType(Material.AIR, false);
-                }
-                // Outer wall
-                if (dist > R - 1.2) {
-                    for (int y = ev.cy + 1; y <= ev.cy + 4; y++) {
-                        boolean lit = y == ev.cy + 4 && ((dx + dz) & 1) == 0;
-                        w.getBlockAt(x, y, z).setType(lit ? t.light() : t.wall(), false);
-                    }
-                }
-            }
-        }
-
-        // Four lit pillars
-        int[][] corners = {{6, 6}, {6, -6}, {-6, 6}, {-6, -6}};
-        for (int[] c : corners) {
-            for (int y = ev.cy + 1; y <= ev.cy + 6; y++) {
-                w.getBlockAt(ev.cx + c[0], y, ev.cz + c[1]).setType(t.pillar(), false);
-            }
-            w.getBlockAt(ev.cx + c[0], ev.cy + 7, ev.cz + c[1]).setType(t.light(), false);
-        }
-
-        // Pedestal: a 3x3 base with a locked block on top
-        for (int dx = -1; dx <= 1; dx++) {
-            for (int dz = -1; dz <= 1; dz++) {
-                Block b = w.getBlockAt(ev.cx + dx, ev.cy + 1, ev.cz + dz);
-                b.setType(t.wall(), false);
-                ev.protectedBlocks.add(b);
-            }
-        }
-        Block top = w.getBlockAt(ev.cx, ev.cy + 2, ev.cz);
-        top.setType(Material.BEDROCK, false); // locked
-        ev.protectedBlocks.add(top);
-        ev.pedestalTop = top;
-
-        // The weapon floating above the pedestal
-        Location displayLoc = new Location(w, ev.cx + 0.5, ev.cy + 3.3, ev.cz + 0.5);
-        ev.display = w.spawn(displayLoc, ItemDisplay.class, d -> {
-            d.setItemStack(ev.reward);
-            d.setBillboard(Display.Billboard.VERTICAL);
-            d.setGlowing(true);
-        });
+    private void protectSet(ArenaEvent ev, Block block, Material material) {
+        block.setType(material, false);
+        ev.protectedBlocks.add(block);
     }
 
     private void tickEvent(ArenaEvent ev) {
@@ -1159,11 +1231,22 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         Location top = ev.pedestalTop.getLocation().add(0.5, 1.5, 0.5);
         if (ev.unlocked) {
             ev.world.spawnParticle(Particle.TOTEM_OF_UNDYING, top, 6, 0.4, 0.5, 0.4, 0.02);
+            for (int i = 0; i < 12; i++) {
+                ev.world.spawnParticle(Particle.END_ROD, top.clone().add(0, i, 0), 1, 0.05, 0, 0.05, 0);
+            }
             return;
         }
         ev.world.spawnParticle(Particle.END_ROD, top, 2, 0.4, 0.5, 0.4, 0.02);
 
         if (ev.waveActive) {
+            // Keep the enemies hunting the players
+            for (UUID id : ev.mobs) {
+                Entity e = getServer().getEntity(id);
+                if (e instanceof Mob m && m.getTarget() == null) {
+                    Player near = nearestArenaPlayer(ev, m.getLocation());
+                    if (near != null) m.setTarget(near);
+                }
+            }
             ev.mobs.removeIf(id -> {
                 Entity e = getServer().getEntity(id);
                 return e == null || !e.isValid();
@@ -1184,25 +1267,86 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    private Player nearestArenaPlayer(ArenaEvent ev, Location from) {
+        Player best = null;
+        double bestDist = Double.MAX_VALUE;
+        double limit = (ARENA_RADIUS + 5.0) * (ARENA_RADIUS + 5.0);
+        Location center = new Location(ev.world, ev.cx, ev.cy, ev.cz);
+        for (Player p : ev.world.getPlayers()) {
+            if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR || p.getGameMode() == GameMode.CREATIVE) continue;
+            if (p.getLocation().distanceSquared(center) > limit) continue;
+            double d = p.getLocation().distanceSquared(from);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
     private void spawnWave(ArenaEvent ev) {
         ev.wave++;
         ev.waveActive = true;
         int count = WAVE_FIRST_SIZE + WAVE_SIZE_GROWTH * (ev.wave - 1);
+        boolean finalWave = ev.wave >= EVENT_WAVES;
         java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
 
-        for (int i = 0; i < count; i++) {
+        for (int i = 0; i < count + (finalWave ? FINAL_WAVE_RAVAGERS : 0); i++) {
+            EntityType type = i < count
+                    ? ev.theme.mobs()[rnd.nextInt(ev.theme.mobs().length)]
+                    : EntityType.RAVAGER;
             double angle = rnd.nextDouble() * 2 * Math.PI;
-            double dist = ARENA_RADIUS - 3 + rnd.nextDouble() * 1.5;
+            double dist = ARENA_RADIUS - 4 + rnd.nextDouble() * 1.5;
             Location spawn = new Location(ev.world,
                     ev.cx + 0.5 + Math.cos(angle) * dist, ev.cy + 1, ev.cz + 0.5 + Math.sin(angle) * dist);
-            EntityType type = ev.theme.mobs()[rnd.nextInt(ev.theme.mobs().length)];
             Entity e = ev.world.spawnEntity(spawn, type);
-            if (e instanceof LivingEntity le) le.setRemoveWhenFarAway(false);
+            if (e instanceof LivingEntity le) buffWaveMob(le, type, ev.wave);
+            if (e instanceof Mob m) {
+                Player near = nearestArenaPlayer(ev, spawn);
+                if (near != null) m.setTarget(near);
+            }
             ev.mobs.add(e.getUniqueId());
             ev.world.spawnParticle(Particle.POOF, spawn.clone().add(0, 1, 0), 6, 0.3, 0.5, 0.3, 0.02);
         }
         notifyNearby(ev, Component.text("Wave " + ev.wave + " / " + EVENT_WAVES, ev.theme.color()),
-                Component.text(count + " enemies", NamedTextColor.GRAY));
+                Component.text(count + " enemies" + (finalWave ? " and " + FINAL_WAVE_RAVAGERS + " ravagers" : ""),
+                        NamedTextColor.GRAY));
+    }
+
+    // Each wave hits harder: tougher, faster, stronger, and better armored
+    private void buffWaveMob(LivingEntity le, EntityType type, int wave) {
+        le.setRemoveWhenFarAway(false);
+        le.addPotionEffect(new PotionEffect(PotionEffectType.ABSORPTION, PotionEffect.INFINITE_DURATION, wave - 1, false, false));
+        if (wave >= 2) {
+            le.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 0, false, false));
+        }
+        if (wave >= 3) {
+            le.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION,
+                    wave >= 5 ? 1 : 0, false, false));
+        }
+        if (wave >= 4) {
+            le.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, PotionEffect.INFINITE_DURATION, 0, false, false));
+        }
+
+        if (wave >= 2 && ARMORABLE_MOBS.contains(type)) {
+            String tier = wave >= 5 ? "NETHERITE" : wave >= 4 ? "DIAMOND" : wave >= 3 ? "IRON" : "CHAINMAIL";
+            EntityEquipment eq = le.getEquipment();
+            if (eq != null) {
+                eq.setHelmet(new ItemStack(Material.valueOf(tier + "_HELMET")));
+                eq.setChestplate(new ItemStack(Material.valueOf(tier + "_CHESTPLATE")));
+                eq.setLeggings(new ItemStack(Material.valueOf(tier + "_LEGGINGS")));
+                eq.setBoots(new ItemStack(Material.valueOf(tier + "_BOOTS")));
+                eq.setHelmetDropChance(0f);
+                eq.setChestplateDropChance(0f);
+                eq.setLeggingsDropChance(0f);
+                eq.setBootsDropChance(0f);
+                if (wave >= 3 && (type == EntityType.HUSK || type == EntityType.WITHER_SKELETON)) {
+                    String sword = wave >= 5 ? "NETHERITE" : wave >= 4 ? "DIAMOND" : "IRON";
+                    eq.setItemInMainHand(new ItemStack(Material.valueOf(sword + "_SWORD")));
+                    eq.setItemInMainHandDropChance(0f);
+                }
+            }
+        }
     }
 
     private void unlockEvent(ArenaEvent ev) {
@@ -1272,26 +1416,62 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         getServer().getScheduler().runTaskLater(this, () -> restoreArena(ev), ARENA_RESTORE_DELAY_TICKS);
     }
 
-    // Puts the world back the way it was and removes the event
-    private void restoreArena(ArenaEvent ev) {
-        if (ev.restored) return;
-        ev.restored = true;
-        ev.ended = true;
-        if (ev.task != null) ev.task.cancel();
-
+    private void removeEventEntities(ArenaEvent ev) {
         for (UUID id : ev.mobs) {
             Entity e = getServer().getEntity(id);
             if (e != null) e.remove();
         }
         ev.mobs.clear();
         if (ev.display != null && ev.display.isValid()) ev.display.remove();
+    }
 
+    // Puts the world back the way it was, a slice at a time so the server doesn't lag
+    private void restoreArena(ArenaEvent ev) {
+        if (ev.restored) return;
+        ev.restored = true;
+        ev.ended = true;
+        if (ev.task != null) ev.task.cancel();
+        if (ev.buildTask != null) ev.buildTask.cancel();
+        removeEventEntities(ev);
+
+        List<BlockState> states = new ArrayList<>(ev.saved);
+        ev.saved.clear();
+        ev.protectedBlocks.clear();
+
+        new BukkitRunnable() {
+            int index = 0;
+
+            @Override
+            public void run() {
+                int end = Math.min(index + RESTORE_STATES_PER_TICK, states.size());
+                for (; index < end; index++) {
+                    states.get(index).update(true, false);
+                }
+                if (index >= states.size()) {
+                    cancel();
+                    finishRestore(ev);
+                }
+            }
+        }.runTaskTimer(this, 1L, 1L);
+    }
+
+    // Same thing, all at once (used when the server is shutting down)
+    private void restoreArenaNow(ArenaEvent ev) {
+        if (ev.restored) return;
+        ev.restored = true;
+        ev.ended = true;
+        if (ev.task != null) ev.task.cancel();
+        if (ev.buildTask != null) ev.buildTask.cancel();
+        removeEventEntities(ev);
         for (BlockState st : ev.saved) {
             st.update(true, false);
         }
         ev.saved.clear();
         ev.protectedBlocks.clear();
+        finishRestore(ev);
+    }
 
+    private void finishRestore(ArenaEvent ev) {
         // Anyone still standing in the old arena gets lifted out of the ground
         double limit = (ARENA_RADIUS + 1) * (ARENA_RADIUS + 1);
         for (Player p : ev.world.getPlayers()) {
