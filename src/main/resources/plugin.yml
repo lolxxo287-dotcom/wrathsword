@@ -31,6 +31,10 @@ commands:
     description: Gives you the Greed crossbow
     usage: /greed
     permission: greed.give
+  temperance:
+    description: Gives you the Temperance scythe
+    usage: /temperance
+    permission: temperance.give
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -40,7 +44,7 @@ commands:
     usage: /clearcooldowns [player]
     permission: wrath.clearcooldowns
   sinners:
-    description: Gives you all eight weapons
+    description: Gives you all nine weapons
     usage: /sinners
     permission: sinners.give
 permissions:
@@ -68,6 +72,12 @@ permissions:
   charity.give:
     description: Allows giving yourself the Charity shield
     default: op
+  gluttony.give:
+    description: Allows giving yourself the Gluttony crossbow
+    default: op
   greed.give:
     description: Allows giving yourself the Greed crossbow
+    default: op
+  temperance.give:
+    description: Allows giving yourself the Temperance scythe
     default: op
