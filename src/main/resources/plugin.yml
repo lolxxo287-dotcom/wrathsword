@@ -35,6 +35,10 @@ commands:
     description: Gives you the Temperance scythe
     usage: /temperance
     permission: temperance.give
+  pride:
+    description: Gives you the Pride helmet
+    usage: /pride
+    permission: pride.give
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -44,7 +48,7 @@ commands:
     usage: /clearcooldowns [player]
     permission: wrath.clearcooldowns
   sinners:
-    description: Gives you all nine weapons
+    description: Gives you all ten items
     usage: /sinners
     permission: sinners.give
 permissions:
@@ -80,4 +84,7 @@ permissions:
     default: op
   temperance.give:
     description: Allows giving yourself the Temperance scythe
+    default: op
+  pride.give:
+    description: Allows giving yourself the Pride helmet
     default: op
