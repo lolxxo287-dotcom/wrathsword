@@ -39,6 +39,8 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 import org.bukkit.World;
+import org.bukkit.entity.Wolf;
+import org.bukkit.event.player.PlayerFishEvent;
 import java.util.LinkedHashSet;
 import org.bukkit.entity.Item;
 import org.bukkit.event.entity.EntityShootBowEvent;
@@ -103,6 +105,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double GLUTTONY_DISARM_RANGE = 30.0;          // blocks
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
+    // ---- Dogs fishing rod ----
+    private static final int DOG_COUNT = 50;
+    private static final int DOG_STRENGTH_AMP = 1;   // Strength 2
+    private static final int DOG_SPEED_AMP = 1;      // Speed 2
+
     // ---- Pride helmet ----
     private static final int PRIDE_STRENGTH_AMP = 1;          // Strength 2
     private static final double PRIDE_GLOW_RANGE = 30.0;      // players this close get highlighted (for the wearer only)
@@ -154,6 +161,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private NamespacedKey greedKey;
     private NamespacedKey temperanceKey;
     private NamespacedKey prideKey;
+    private NamespacedKey dogsKey;
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -202,6 +210,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         greedKey = new NamespacedKey(this, "greed_crossbow");
         temperanceKey = new NamespacedKey(this, "temperance_scythe");
         prideKey = new NamespacedKey(this, "pride_helmet");
+        dogsKey = new NamespacedKey(this, "dogs_rod");
         getServer().getScheduler().runTaskTimer(this, this::tickPride, PRIDE_CHECK_TICKS, PRIDE_CHECK_TICKS);
         gluttonyKey = new NamespacedKey(this, "gluttony_crossbow");
         getServer().getScheduler().runTaskTimer(this, this::tickCharity, 5L, 5L);
@@ -255,6 +264,29 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private boolean isPatience(ItemStack item) {
         if (item == null || item.getType() != Material.MACE || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
+    }
+
+    private ItemStack createDogsRod() {
+        ItemStack rod = new ItemStack(Material.FISHING_ROD);
+        ItemMeta meta = rod.getItemMeta();
+        meta.displayName(Component.text("Dogs", NamedTextColor.GREEN)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Use: summon 50 armored dogs", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Use again: call your dogs back to you", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + use: send your dogs away", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(dogsKey, PersistentDataType.BYTE, (byte) 1);
+        rod.setItemMeta(meta);
+        return rod;
+    }
+
+    private boolean isDogsRod(ItemStack item) {
+        if (item == null || item.getType() != Material.FISHING_ROD || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(dogsKey, PersistentDataType.BYTE);
     }
 
     private ItemStack createPride() {
@@ -504,6 +536,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         } else if (cmd.getName().equalsIgnoreCase("gluttony")) {
             player.getInventory().addItem(createGluttony());
             player.sendMessage(Component.text("You have received Gluttony.", NamedTextColor.YELLOW));
+        } else if (cmd.getName().equalsIgnoreCase("dogs")) {
+            player.getInventory().addItem(createDogsRod());
+            player.sendMessage(Component.text("You have received the Dogs rod.", NamedTextColor.GREEN));
         } else if (cmd.getName().equalsIgnoreCase("pride")) {
             player.getInventory().addItem(createPride());
             player.sendMessage(Component.text("You have received Pride.", NamedTextColor.LIGHT_PURPLE));
@@ -545,6 +580,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 dash(player);
             } else {
                 launch(player);
+            }
+            return;
+        }
+        if (isDogsRod(held)) {
+            event.setCancelled(true); // stops the bobber from being cast
+            if (player.isSneaking()) {
+                dismissDogs(player);
+            } else {
+                useDogsRod(player);
             }
             return;
         }
@@ -827,6 +871,102 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         target.getWorld().playSound(target.getLocation(), Sound.ENTITY_ITEM_BREAK, 1.0f, 0.8f);
         target.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 20, 0.4, 0.6, 0.4, 0.1);
         target.sendMessage(Component.text("Gluttony forced you to drop your item!", NamedTextColor.YELLOW));
+    }
+
+    // ---------------- Dogs ----------------
+
+    @EventHandler
+    public void onDogsRodCast(PlayerFishEvent event) {
+        Player p = event.getPlayer();
+        if (isDogsRod(p.getInventory().getItemInMainHand()) || isDogsRod(p.getInventory().getItemInOffHand())) {
+            event.setCancelled(true); // the rod never actually fishes
+        }
+    }
+
+    // Finds this player's dogs (works after restarts too, as long as their chunks are loaded)
+    private List<Wolf> getPack(UUID owner) {
+        List<Wolf> pack = new ArrayList<>();
+        String ownerText = owner.toString();
+        for (World w : getServer().getWorlds()) {
+            for (Wolf wolf : w.getEntitiesByClass(Wolf.class)) {
+                String o = wolf.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+                if (ownerText.equals(o)) pack.add(wolf);
+            }
+        }
+        return pack;
+    }
+
+    private Location spreadLocation(Location base) {
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        double angle = rnd.nextDouble() * 2 * Math.PI;
+        double dist = 1.5 + rnd.nextDouble() * 2.5;
+        Location loc = base.clone().add(Math.cos(angle) * dist, 0, Math.sin(angle) * dist);
+        if (!loc.getBlock().isPassable() || !loc.clone().add(0, 1, 0).getBlock().isPassable()) {
+            return base.clone(); // don't spawn inside walls
+        }
+        return loc;
+    }
+
+    private void useDogsRod(Player player) {
+        List<Wolf> pack = getPack(player.getUniqueId());
+        if (pack.isEmpty()) {
+            summonDogs(player);
+        } else {
+            callBackDogs(player, pack);
+        }
+    }
+
+    private void summonDogs(Player player) {
+        UUID id = player.getUniqueId();
+        World world = player.getWorld();
+        Location base = player.getLocation();
+
+        for (int i = 0; i < DOG_COUNT; i++) {
+            Location spawn = spreadLocation(base);
+            world.spawn(spawn, Wolf.class, w -> {
+                w.setTamed(true);
+                w.setOwner(player);
+                w.setSitting(false);
+                // Marks it as yours, so your abilities and zombies leave it alone
+                w.getPersistentDataContainer().set(minionKey, PersistentDataType.STRING, id.toString());
+
+                EntityEquipment eq = w.getEquipment();
+                eq.setItem(EquipmentSlot.BODY, new ItemStack(Material.WOLF_ARMOR));
+                eq.setDropChance(EquipmentSlot.BODY, 0f);
+
+                w.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION, DOG_STRENGTH_AMP, false, false));
+                w.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, DOG_SPEED_AMP, false, false));
+                w.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0, false, false));
+            });
+        }
+        world.spawnParticle(Particle.CLOUD, base.clone().add(0, 0.5, 0), 60, 2.5, 0.3, 2.5, 0.05);
+        world.playSound(base, Sound.ENTITY_WOLF_HOWL, 1.5f, 1.0f);
+        player.sendMessage(Component.text("You summoned " + DOG_COUNT + " dogs.", NamedTextColor.GREEN));
+    }
+
+    private void callBackDogs(Player player, List<Wolf> pack) {
+        Location base = player.getLocation();
+        for (Wolf wolf : pack) {
+            wolf.setSitting(false);
+            wolf.setTarget(null);
+            wolf.teleport(spreadLocation(base));
+        }
+        base.getWorld().spawnParticle(Particle.CLOUD, base.clone().add(0, 0.5, 0), 40, 2.5, 0.3, 2.5, 0.05);
+        base.getWorld().playSound(base, Sound.ENTITY_WOLF_HOWL, 1.2f, 1.3f);
+        player.sendMessage(Component.text("Called back " + pack.size() + " dogs.", NamedTextColor.GREEN));
+    }
+
+    private void dismissDogs(Player player) {
+        List<Wolf> pack = getPack(player.getUniqueId());
+        if (pack.isEmpty()) {
+            player.sendActionBar(Component.text("You have no dogs out", NamedTextColor.GRAY));
+            return;
+        }
+        for (Wolf wolf : pack) {
+            wolf.getWorld().spawnParticle(Particle.POOF, wolf.getLocation().add(0, 0.5, 0), 8, 0.3, 0.3, 0.3, 0.02);
+            wolf.remove();
+        }
+        player.sendMessage(Component.text("You sent " + pack.size() + " dogs away.", NamedTextColor.GRAY));
     }
 
     // ---------------- Pride ----------------
