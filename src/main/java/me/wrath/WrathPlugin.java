@@ -103,6 +103,23 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double GLUTTONY_DISARM_RANGE = 30.0;          // blocks
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
+    // ---- Temperance scythe ----
+    private static final double TEMPERANCE_BASE_MULTIPLIER = 7.0;     // makes the hoe hit about as hard as a sword
+    private static final double TEMPERANCE_CRIT_CHANCE = 0.5;         // 50% chance on hit
+    private static final double TEMPERANCE_CRIT_MULTIPLIER = 3.0;     // 3x damage
+    private static final double WAVE_DAMAGE = 16.0;                   // 16 HP = 8 hearts
+    private static final double WAVE_RANGE = 20.0;                    // how far the wave travels
+    private static final double WAVE_HALF_WIDTH = 3.0;                // wave is 6 blocks wide
+    private static final long WAVE_COOLDOWN_MS = 100000;              // 100 seconds (right click)
+    private static final int PILLAR_COUNT = 10;
+    private static final double PILLAR_DISTANCE = 10.0;               // blocks from the player
+    private static final double PILLAR_RADIUS = 1.5;                  // how wide each beam hits
+    private static final double PILLAR_HEIGHT = 12.0;
+    private static final double PILLAR_DAMAGE = 10.0;                 // 10 HP = 5 hearts
+    private static final int PILLAR_DAMAGE_INTERVAL_TICKS = 10;       // damage every 10 ticks
+    private static final int PILLAR_DURATION_TICKS = 200;             // pillars last 10 seconds
+    private static final long PILLAR_COOLDOWN_MS = 60000;             // 60 seconds (shift + right click)
+
     // ---- Greed crossbow ----
     private static final double GREED_BEAM_DAMAGE = 10.0;          // 10 HP = 5 hearts
     private static final double GREED_BEAM_RANGE = 50.0;           // blocks
@@ -128,6 +145,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private NamespacedKey envyKey;
     private NamespacedKey charityKey;
     private NamespacedKey greedKey;
+    private NamespacedKey temperanceKey;
+    private boolean inTemperanceDamage = false;
+    private final Map<UUID, Long> waveCooldowns = new HashMap<>();
+    private final Map<UUID, Long> pillarCooldowns = new HashMap<>();
     private final Map<UUID, Long> greedCooldowns = new HashMap<>();
     private final Map<UUID, Long> greedDisarmCooldowns = new HashMap<>();
     private NamespacedKey gluttonyKey;
@@ -168,6 +189,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         envyMaterial = spear != null ? spear : Material.TRIDENT;
         charityKey = new NamespacedKey(this, "charity_shield");
         greedKey = new NamespacedKey(this, "greed_crossbow");
+        temperanceKey = new NamespacedKey(this, "temperance_scythe");
         gluttonyKey = new NamespacedKey(this, "gluttony_crossbow");
         getServer().getScheduler().runTaskTimer(this, this::tickCharity, 5L, 5L);
         minionKey = new NamespacedKey(this, "sloth_minion");
@@ -219,6 +241,29 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private boolean isPatience(ItemStack item) {
         if (item == null || item.getType() != Material.MACE || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
+    }
+
+    private ItemStack createTemperance() {
+        ItemStack scythe = new ItemStack(Material.NETHERITE_HOE);
+        ItemMeta meta = scythe.getItemMeta();
+        meta.displayName(Component.text("Temperance", NamedTextColor.BLUE)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Hit: 50% chance to deal 3x damage", NamedTextColor.AQUA)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Right-click: send a wave of water", NamedTextColor.AQUA)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Shift + right-click: summon 10 pillars of beams", NamedTextColor.AQUA)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(temperanceKey, PersistentDataType.BYTE, (byte) 1);
+        scythe.setItemMeta(meta);
+        return scythe;
+    }
+
+    private boolean isTemperance(ItemStack item) {
+        if (item == null || item.getType() != Material.NETHERITE_HOE || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(temperanceKey, PersistentDataType.BYTE);
     }
 
     private ItemStack createGreed() {
@@ -325,6 +370,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         curseCooldowns.remove(id);         // Envy curse
         greedCooldowns.remove(id);         // Greed beam
         greedDisarmCooldowns.remove(id);   // Greed disarm
+        waveCooldowns.remove(id);          // Temperance wave
+        pillarCooldowns.remove(id);        // Temperance pillars
         gluttonyBeamCooldowns.remove(id);  // Gluttony beam
         gluttonyDisarmCooldowns.remove(id); // Gluttony disarm
     }
@@ -410,16 +457,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("sinners")) {
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(
-                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed());
+                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed(), createTemperance());
             // If the inventory is full, drop whatever didn't fit at your feet
             leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
-            player.sendMessage(Component.text("You have received all eight sinner weapons.", NamedTextColor.DARK_RED));
+            player.sendMessage(Component.text("You have received all nine sinner weapons.", NamedTextColor.DARK_RED));
         } else if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
         } else if (cmd.getName().equalsIgnoreCase("gluttony")) {
             player.getInventory().addItem(createGluttony());
             player.sendMessage(Component.text("You have received Gluttony.", NamedTextColor.YELLOW));
+        } else if (cmd.getName().equalsIgnoreCase("temperance")) {
+            player.getInventory().addItem(createTemperance());
+            player.sendMessage(Component.text("You have received Temperance.", NamedTextColor.BLUE));
         } else if (cmd.getName().equalsIgnoreCase("greed")) {
             player.getInventory().addItem(createGreed());
             player.sendMessage(Component.text("You have received Greed.", NamedTextColor.GOLD));
@@ -455,6 +505,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 dash(player);
             } else {
                 launch(player);
+            }
+            return;
+        }
+        if (isTemperance(held)) {
+            event.setCancelled(true); // stops the hoe from tilling soil
+            if (player.isSneaking()) {
+                beamPillars(player);
+            } else {
+                waterWave(player);
             }
             return;
         }
@@ -542,6 +601,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         removeCharity(event.getPlayer());
         greedCooldowns.remove(id);
         greedDisarmCooldowns.remove(id);
+        waveCooldowns.remove(id);
+        pillarCooldowns.remove(id);
         removeMinions(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
@@ -722,6 +783,179 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         target.getWorld().playSound(target.getLocation(), Sound.ENTITY_ITEM_BREAK, 1.0f, 0.8f);
         target.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 20, 0.4, 0.6, 0.4, 0.1);
         target.sendMessage(Component.text("Gluttony forced you to drop your item!", NamedTextColor.YELLOW));
+    }
+
+    // ---------------- Temperance ----------------
+
+    // Passive: stronger hits, with a 50% chance of 3x damage
+    @EventHandler(ignoreCancelled = true)
+    public void onTemperanceHit(EntityDamageByEntityEvent event) {
+        if (inTemperanceDamage) return;
+        if (!(event.getDamager() instanceof Player player)) return;
+        if (!(event.getEntity() instanceof LivingEntity victim) || victim instanceof ArmorStand) return;
+        if (!isTemperance(player.getInventory().getItemInMainHand())) return;
+
+        double damage = event.getDamage() * TEMPERANCE_BASE_MULTIPLIER;
+        if (java.util.concurrent.ThreadLocalRandom.current().nextDouble() < TEMPERANCE_CRIT_CHANCE) {
+            damage *= TEMPERANCE_CRIT_MULTIPLIER;
+            Location loc = victim.getLocation().add(0, 1, 0);
+            victim.getWorld().spawnParticle(Particle.CRIT, loc, 30, 0.4, 0.6, 0.4, 0.3);
+            victim.getWorld().playSound(loc, Sound.ENTITY_PLAYER_ATTACK_CRIT, 1.0f, 0.8f);
+        }
+        event.setDamage(damage);
+    }
+
+    private void abilityDamage(LivingEntity target, double amount, Player source) {
+        inTemperanceDamage = true;
+        try {
+            target.setNoDamageTicks(0);
+            target.damage(amount, source);
+        } finally {
+            inTemperanceDamage = false;
+        }
+    }
+
+    private boolean canTemperanceHit(Entity e, Player player) {
+        if (!(e instanceof LivingEntity) || e instanceof ArmorStand || e.equals(player)) return false;
+        String owner = e.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+        if (owner != null && owner.equals(player.getUniqueId().toString())) return false; // your own zombies
+        return !(e instanceof Player p && p.getGameMode() == GameMode.SPECTATOR);
+    }
+
+    private void waterWave(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = waveCooldowns.get(id);
+        if (last != null && now - last < WAVE_COOLDOWN_MS) {
+            sendCooldown(player, "Wave", WAVE_COOLDOWN_MS - (now - last));
+            return;
+        }
+        waveCooldowns.put(id, now);
+
+        World world = player.getWorld();
+        Location origin = player.getLocation();
+        Vector flat = player.getEyeLocation().getDirection().setY(0);
+        if (flat.lengthSquared() < 0.0001) flat = new Vector(0, 0, 1);
+        final Vector forward = flat.normalize();
+        final Vector side = new Vector(-forward.getZ(), 0, forward.getX());
+
+        world.playSound(origin, Sound.ENTITY_GENERIC_SPLASH, 1.5f, 0.7f);
+        Particle.DustOptions blue = new Particle.DustOptions(Color.fromRGB(40, 120, 255), 1.8f);
+        Set<UUID> alreadyHit = new HashSet<>();
+
+        new BukkitRunnable() {
+            double dist = 2.0;
+
+            @Override
+            public void run() {
+                if (dist > WAVE_RANGE || !player.isOnline()) {
+                    cancel();
+                    return;
+                }
+                Location center = origin.clone().add(forward.clone().multiply(dist));
+                // Stop when the wave hits a wall
+                if (center.getBlock().getType().isSolid() && center.clone().add(0, 1, 0).getBlock().getType().isSolid()) {
+                    cancel();
+                    return;
+                }
+
+                // Draw the wave front
+                for (double w = -WAVE_HALF_WIDTH; w <= WAVE_HALF_WIDTH; w += 0.75) {
+                    for (double h = 0; h <= 2.5; h += 0.625) {
+                        Location pt = center.clone().add(side.clone().multiply(w)).add(0, h, 0);
+                        world.spawnParticle(Particle.SPLASH, pt, 2, 0.1, 0.1, 0.1, 0.05);
+                        world.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, blue);
+                    }
+                }
+
+                // Hit everything in the wave front, once each
+                for (Entity e : world.getNearbyEntities(center, WAVE_HALF_WIDTH + 2, 3, WAVE_HALF_WIDTH + 2)) {
+                    if (!canTemperanceHit(e, player)) continue;
+                    if (e.getLocation().getY() < origin.getY() - 1 || e.getLocation().getY() > origin.getY() + 3) continue;
+                    Vector rel = e.getLocation().toVector().subtract(center.toVector()).setY(0);
+                    if (Math.abs(rel.dot(side)) > WAVE_HALF_WIDTH + 0.5 || Math.abs(rel.dot(forward)) > 1.5) continue;
+                    if (!alreadyHit.add(e.getUniqueId())) continue;
+
+                    LivingEntity target = (LivingEntity) e;
+                    abilityDamage(target, WAVE_DAMAGE, player);
+                    target.setVelocity(forward.clone().multiply(1.0).setY(0.4)); // washed forward
+                }
+                dist += 1.0;
+            }
+        }.runTaskTimer(this, 0L, 1L);
+    }
+
+    private double groundY(Location loc, double fallbackY) {
+        World w = loc.getWorld();
+        int x = loc.getBlockX();
+        int z = loc.getBlockZ();
+        int start = (int) Math.floor(fallbackY) + 4;
+        int end = (int) Math.floor(fallbackY) - 6;
+        for (int y = start; y >= end; y--) {
+            if (w.getBlockAt(x, y, z).getType().isSolid() && !w.getBlockAt(x, y + 1, z).getType().isSolid()) {
+                return y + 1;
+            }
+        }
+        return fallbackY;
+    }
+
+    private void beamPillars(Player player) {
+        UUID id = player.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = pillarCooldowns.get(id);
+        if (last != null && now - last < PILLAR_COOLDOWN_MS) {
+            sendCooldown(player, "Pillars", PILLAR_COOLDOWN_MS - (now - last));
+            return;
+        }
+        pillarCooldowns.put(id, now);
+
+        World world = player.getWorld();
+        Location center = player.getLocation();
+        List<Location> pillars = new ArrayList<>();
+        for (int i = 0; i < PILLAR_COUNT; i++) {
+            double angle = 2 * Math.PI * i / PILLAR_COUNT;
+            Location base = center.clone().add(Math.cos(angle) * PILLAR_DISTANCE, 0, Math.sin(angle) * PILLAR_DISTANCE);
+            base.setY(groundY(base, center.getY()));
+            pillars.add(base);
+        }
+
+        world.playSound(center, Sound.BLOCK_BEACON_ACTIVATE, 1.5f, 1.2f);
+        Particle.DustOptions cyan = new Particle.DustOptions(Color.fromRGB(80, 220, 255), 1.6f);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!player.isOnline() || ticks >= PILLAR_DURATION_TICKS) {
+                    cancel();
+                    return;
+                }
+                boolean damageTick = ticks % PILLAR_DAMAGE_INTERVAL_TICKS == 0;
+
+                for (Location base : pillars) {
+                    // Draw the beam
+                    for (double y = 0; y <= PILLAR_HEIGHT; y += 0.75) {
+                        Location pt = base.clone().add(0, y, 0);
+                        world.spawnParticle(Particle.END_ROD, pt, 1, 0.1, 0, 0.1, 0);
+                        world.spawnParticle(Particle.DUST, pt, 2, 0.4, 0, 0.4, 0, cyan);
+                    }
+
+                    // Damage everything inside the beam
+                    if (damageTick) {
+                        Location mid = base.clone().add(0, PILLAR_HEIGHT / 2, 0);
+                        for (Entity e : world.getNearbyEntities(mid, PILLAR_RADIUS, PILLAR_HEIGHT / 2, PILLAR_RADIUS)) {
+                            if (!canTemperanceHit(e, player)) continue;
+                            double dx = e.getLocation().getX() - base.getX();
+                            double dz = e.getLocation().getZ() - base.getZ();
+                            if (dx * dx + dz * dz > PILLAR_RADIUS * PILLAR_RADIUS) continue;
+                            abilityDamage((LivingEntity) e, PILLAR_DAMAGE, player);
+                        }
+                    }
+                }
+                ticks += 2;
+            }
+        }.runTaskTimer(this, 0L, 2L);
     }
 
     // ---------------- Greed ----------------
