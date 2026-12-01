@@ -59,6 +59,9 @@ commands:
     description: Gives or removes the Archangel power
     usage: /archangel <give|remove> <player>
     permission: archangel.use
+  trial:
+    description: Find trial chambers, where Sin and Virtue roles are earned
+    usage: /trial <search|spawn>
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -122,3 +125,9 @@ permissions:
   archangel.use:
     description: Allows giving and removing the Archangel power
     default: op
+  trial.spawn:
+    description: Allows spawning trial chambers
+    default: op
+  trial.search:
+    description: Allows finding trial chambers
+    default: true
