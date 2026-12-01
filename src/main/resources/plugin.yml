@@ -51,6 +51,14 @@ commands:
     description: Announces a message to the whole server
     usage: /announce <message>
     permission: announce.use
+  games:
+    usage: /games <start|end>
+    permission: wrath.games
+    permission-message: 'Unknown command. Type "/help" for help.'
+  archangel:
+    description: Gives or removes the Archangel power
+    usage: /archangel <give|remove> <player>
+    permission: archangel.use
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -108,4 +116,9 @@ permissions:
     default: op
   announce.use:
     description: Allows using /announce
+    default: op
+  wrath.games:
+    default: false
+  archangel.use:
+    description: Allows giving and removing the Archangel power
     default: op
