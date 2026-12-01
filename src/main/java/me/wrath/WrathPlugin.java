@@ -103,6 +103,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double GLUTTONY_DISARM_RANGE = 30.0;          // blocks
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
+    // ---- Pride helmet ----
+    private static final int PRIDE_STRENGTH_AMP = 1;          // Strength 2
+    private static final double PRIDE_GLOW_RANGE = 30.0;      // players this close get highlighted (for the wearer only)
+    private static final double PRIDE_LOOK_RANGE = 40.0;      // how far you can "look at" something
+    private static final int PRIDE_LOOK_TICKS = 200;          // look at something for 10 seconds to curse it
+    private static final int PRIDE_CHECK_TICKS = 5;           // how often Pride updates
+
     // ---- Temperance scythe ----
     private static final double TEMPERANCE_BASE_MULTIPLIER = 9.0;     // base hit damage: 9 HP (4.5 hearts) at full charge
     private static final double TEMPERANCE_CRIT_CHANCE = 0.5;         // 50% chance on hit
@@ -112,8 +119,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double WAVE_HALF_WIDTH = 3.0;                // wave is 6 blocks wide
     private static final long WAVE_COOLDOWN_MS = 100000;              // 100 seconds (right click)
     private static final int PILLAR_COUNT = 10;
-    private static final double PILLAR_DISTANCE = 10.0;               // blocks from the player
-    private static final double PILLAR_RADIUS = 1.5;                  // how wide each beam hits
+    private static final double PILLAR_DISTANCE = 5.0;                // blocks from the player (tight ring, no gaps)
+    private static final double PILLAR_RADIUS = 1.7;                  // how wide each beam hits (beams overlap)
     private static final double PILLAR_HEIGHT = 12.0;
     private static final double PILLAR_DAMAGE = 10.0;                 // 10 HP = 5 hearts
     private static final int PILLAR_DAMAGE_INTERVAL_TICKS = 10;       // damage every 10 ticks
@@ -146,6 +153,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private NamespacedKey charityKey;
     private NamespacedKey greedKey;
     private NamespacedKey temperanceKey;
+    private NamespacedKey prideKey;
+    private final Set<UUID> prideActive = new HashSet<>();
+    private final Map<UUID, UUID> lookTargets = new HashMap<>();
+    private final Map<UUID, Integer> lookTicks = new HashMap<>();
     private boolean inTemperanceDamage = false;
     private final Map<UUID, Long> waveCooldowns = new HashMap<>();
     private final Map<UUID, Long> pillarCooldowns = new HashMap<>();
@@ -190,6 +201,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         charityKey = new NamespacedKey(this, "charity_shield");
         greedKey = new NamespacedKey(this, "greed_crossbow");
         temperanceKey = new NamespacedKey(this, "temperance_scythe");
+        prideKey = new NamespacedKey(this, "pride_helmet");
+        getServer().getScheduler().runTaskTimer(this, this::tickPride, PRIDE_CHECK_TICKS, PRIDE_CHECK_TICKS);
         gluttonyKey = new NamespacedKey(this, "gluttony_crossbow");
         getServer().getScheduler().runTaskTimer(this, this::tickCharity, 5L, 5L);
         minionKey = new NamespacedKey(this, "sloth_minion");
@@ -204,6 +217,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         new ArrayList<>(minions.keySet()).forEach(this::removeMinions);
         new ArrayList<>(tridentDashes.keySet()).forEach(this::stopTridentDash);
         getServer().getOnlinePlayers().forEach(this::removeCharity);
+        getServer().getOnlinePlayers().forEach(this::removePride);
     }
 
     private ItemStack createWrath() {
@@ -241,6 +255,29 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private boolean isPatience(ItemStack item) {
         if (item == null || item.getType() != Material.MACE || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(patienceKey, PersistentDataType.BYTE);
+    }
+
+    private ItemStack createPride() {
+        ItemStack helmet = new ItemStack(Material.NETHERITE_HELMET);
+        ItemMeta meta = helmet.getItemMeta();
+        meta.displayName(Component.text("Pride", NamedTextColor.LIGHT_PURPLE)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("While worn: Strength 2", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Nearby players are highlighted (only you see it)", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Look at something for 10 seconds to curse it", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(prideKey, PersistentDataType.BYTE, (byte) 1);
+        helmet.setItemMeta(meta);
+        return helmet;
+    }
+
+    private boolean isPride(ItemStack item) {
+        if (item == null || item.getType() != Material.NETHERITE_HELMET || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(prideKey, PersistentDataType.BYTE);
     }
 
     private ItemStack createTemperance() {
@@ -457,16 +494,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("sinners")) {
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(
-                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed(), createTemperance());
+                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed(), createTemperance(), createPride());
             // If the inventory is full, drop whatever didn't fit at your feet
             leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
-            player.sendMessage(Component.text("You have received all nine sinner weapons.", NamedTextColor.DARK_RED));
+            player.sendMessage(Component.text("You have received all ten sinner items.", NamedTextColor.DARK_RED));
         } else if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
         } else if (cmd.getName().equalsIgnoreCase("gluttony")) {
             player.getInventory().addItem(createGluttony());
             player.sendMessage(Component.text("You have received Gluttony.", NamedTextColor.YELLOW));
+        } else if (cmd.getName().equalsIgnoreCase("pride")) {
+            player.getInventory().addItem(createPride());
+            player.sendMessage(Component.text("You have received Pride.", NamedTextColor.LIGHT_PURPLE));
         } else if (cmd.getName().equalsIgnoreCase("temperance")) {
             player.getInventory().addItem(createTemperance());
             player.sendMessage(Component.text("You have received Temperance.", NamedTextColor.BLUE));
@@ -603,6 +643,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         greedDisarmCooldowns.remove(id);
         waveCooldowns.remove(id);
         pillarCooldowns.remove(id);
+        prideActive.remove(id);
+        lookTargets.remove(id);
+        lookTicks.remove(id);
+        removePride(event.getPlayer());
         removeMinions(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
@@ -785,6 +829,111 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         target.sendMessage(Component.text("Gluttony forced you to drop your item!", NamedTextColor.YELLOW));
     }
 
+    // ---------------- Pride ----------------
+
+    private void tickPride() {
+        for (Player p : getServer().getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            if (!isPride(p.getInventory().getHelmet())) {
+                if (prideActive.remove(id)) removePride(p);
+                lookTargets.remove(id);
+                lookTicks.remove(id);
+                continue;
+            }
+            prideActive.add(id);
+
+            // Strength 2 while worn
+            PotionEffect current = p.getPotionEffect(PotionEffectType.STRENGTH);
+            if (current == null || current.getAmplifier() < PRIDE_STRENGTH_AMP) {
+                p.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION,
+                        PRIDE_STRENGTH_AMP, false, false, true));
+            }
+
+            highlightNearbyPlayers(p);
+            trackLook(p);
+        }
+    }
+
+    // Particles are sent only to the wearer, so nobody else sees the highlight
+    private void highlightNearbyPlayers(Player wearer) {
+        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(255, 200, 40), 1.3f);
+        Location wearerLoc = wearer.getLocation();
+        for (Player other : wearer.getWorld().getPlayers()) {
+            if (other.equals(wearer) || other.getGameMode() == GameMode.SPECTATOR) continue;
+            if (other.getLocation().distanceSquared(wearerLoc) > PRIDE_GLOW_RANGE * PRIDE_GLOW_RANGE) continue;
+            Location base = other.getLocation();
+            for (double h = 0; h <= 2.0; h += 0.5) {
+                wearer.spawnParticle(Particle.DUST, base.clone().add(0, h, 0), 2, 0.3, 0.05, 0.3, 0, gold);
+            }
+            wearer.spawnParticle(Particle.END_ROD, base.clone().add(0, 2.4, 0), 1, 0, 0, 0, 0);
+        }
+    }
+
+    private void trackLook(Player p) {
+        UUID id = p.getUniqueId();
+        World world = p.getWorld();
+        Location eye = p.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+
+        RayTraceResult result = world.rayTraceEntities(eye, dir, PRIDE_LOOK_RANGE, 0.3, e ->
+                e instanceof LivingEntity && !e.equals(p) && !(e instanceof ArmorStand)
+                        && !(e instanceof Player sp && sp.getGameMode() == GameMode.SPECTATOR));
+
+        // Something solid in the way means you aren't really looking at it
+        RayTraceResult blockHit = world.rayTraceBlocks(eye, dir, PRIDE_LOOK_RANGE, FluidCollisionMode.NEVER, true);
+        if (result != null && blockHit != null
+                && blockHit.getHitPosition().distance(eye.toVector()) < result.getHitPosition().distance(eye.toVector())) {
+            result = null;
+        }
+
+        LivingEntity target = null;
+        if (result != null && result.getHitEntity() instanceof LivingEntity le) {
+            String owner = le.getPersistentDataContainer().get(minionKey, PersistentDataType.STRING);
+            if (owner == null || !owner.equals(id.toString())) target = le; // never curse your own zombies
+        }
+
+        if (target == null) {
+            lookTargets.remove(id);
+            lookTicks.remove(id);
+            return;
+        }
+
+        UUID targetId = target.getUniqueId();
+        if (!targetId.equals(lookTargets.get(id))) {
+            lookTargets.put(id, targetId); // new target, restart the timer
+            lookTicks.put(id, 0);
+            return;
+        }
+
+        int ticks = lookTicks.getOrDefault(id, 0) + PRIDE_CHECK_TICKS;
+        if (ticks >= PRIDE_LOOK_TICKS) {
+            curseEntity(target);
+            lookTicks.put(id, 0);
+            p.sendActionBar(Component.text("Pride cursed " + target.getName(), NamedTextColor.LIGHT_PURPLE));
+        } else {
+            lookTicks.put(id, ticks);
+            int secondsLeft = (int) Math.ceil((PRIDE_LOOK_TICKS - ticks) / 20.0);
+            p.sendActionBar(Component.text("Pride: cursing in " + secondsLeft + "s", NamedTextColor.DARK_PURPLE));
+        }
+    }
+
+    // Same curse as the Envy spear: Slowness 3 + Wither 4
+    private void curseEntity(LivingEntity target) {
+        target.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, ENVY_CURSE_TICKS, 2, false, true));
+        target.addPotionEffect(new PotionEffect(PotionEffectType.WITHER, ENVY_CURSE_TICKS, 3, false, true));
+        Particle.DustOptions purple = new Particle.DustOptions(Color.fromRGB(90, 0, 130), 1.4f);
+        target.getWorld().spawnParticle(Particle.DUST, target.getLocation().add(0, 1, 0), 25, 0.4, 0.6, 0.4, 0, purple);
+        target.getWorld().playSound(target.getLocation(), Sound.ENTITY_WITHER_AMBIENT, 0.8f, 1.2f);
+    }
+
+    // Only removes the Strength that Pride gave (the infinite one)
+    private void removePride(Player p) {
+        PotionEffect current = p.getPotionEffect(PotionEffectType.STRENGTH);
+        if (current != null && current.getDuration() == PotionEffect.INFINITE_DURATION) {
+            p.removePotionEffect(PotionEffectType.STRENGTH);
+        }
+    }
+
     // ---------------- Temperance ----------------
 
     // Passive: stronger hits, with a 50% chance of 3x damage
@@ -938,7 +1087,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     for (double y = 0; y <= PILLAR_HEIGHT; y += 0.75) {
                         Location pt = base.clone().add(0, y, 0);
                         world.spawnParticle(Particle.END_ROD, pt, 1, 0.1, 0, 0.1, 0);
-                        world.spawnParticle(Particle.DUST, pt, 2, 0.4, 0, 0.4, 0, cyan);
+                        world.spawnParticle(Particle.DUST, pt, 3, 0.8, 0, 0.8, 0, cyan);
                     }
 
                     // Damage everything inside the beam
