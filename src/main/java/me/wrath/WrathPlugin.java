@@ -40,6 +40,15 @@ import java.util.ArrayList;
 import java.util.List;
 import org.bukkit.World;
 import org.bukkit.entity.Wolf;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
+import net.kyori.adventure.title.Title;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockState;
+import org.bukkit.entity.Display;
+import org.bukkit.entity.EntityType;
+import org.bukkit.entity.ItemDisplay;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerFishEvent;
 import java.util.LinkedHashSet;
 import org.bukkit.entity.Item;
@@ -105,6 +114,17 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double GLUTTONY_DISARM_RANGE = 30.0;          // blocks
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
+    // ---- Events (/events) ----
+    private static final int ARENA_RADIUS = 12;
+    private static final int EVENT_WAVES = 3;
+    private static final int WAVE_FIRST_SIZE = 6;              // enemies in wave 1
+    private static final int WAVE_SIZE_GROWTH = 4;             // extra enemies each wave
+    private static final int WAVE_DELAY_SECONDS = 6;           // pause between waves
+    private static final int ARENA_RESTORE_DELAY_TICKS = 600;  // arena collapses 30 seconds after someone claims
+    private static final List<String> EVENT_WEAPONS = List.of(
+            "wrath", "patience", "sloth", "diligence", "envy",
+            "charity", "gluttony", "greed", "temperance", "pride");
+
     // ---- Dogs fishing rod ----
     private static final int DOG_COUNT = 50;
     private static final int DOG_STRENGTH_AMP = 1;   // Strength 2
@@ -162,6 +182,32 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private NamespacedKey temperanceKey;
     private NamespacedKey prideKey;
     private NamespacedKey dogsKey;
+
+    private record Theme(Material floor, Material floorAlt, Material wall, Material pillar, Material light,
+                         NamedTextColor color, EntityType[] mobs) {}
+
+    private static class ArenaEvent {
+        String key;
+        String name;
+        Theme theme;
+        ItemStack reward;
+        World world;
+        int cx, cy, cz;                       // cy is the floor level
+        final List<BlockState> saved = new ArrayList<>();
+        final Set<Block> protectedBlocks = new HashSet<>();
+        Block pedestalTop;
+        ItemDisplay display;
+        final Set<UUID> mobs = new HashSet<>();
+        int wave = 0;
+        boolean waveActive = false;
+        int countdown = 3;
+        boolean unlocked = false;
+        boolean ended = false;
+        boolean restored = false;
+        BukkitTask task;
+    }
+
+    private ArenaEvent activeEvent = null;
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -227,6 +273,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         new ArrayList<>(tridentDashes.keySet()).forEach(this::stopTridentDash);
         getServer().getOnlinePlayers().forEach(this::removeCharity);
         getServer().getOnlinePlayers().forEach(this::removePride);
+        if (activeEvent != null) restoreArena(activeEvent);
     }
 
     private ItemStack createWrath() {
@@ -498,6 +545,18 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("announce")) {
+            if (args.length == 0) {
+                sender.sendMessage(Component.text("Usage: /announce <message>", NamedTextColor.RED));
+                return true;
+            }
+            announce(String.join(" ", args));
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("events")) {
+            handleEventsCommand(sender, args);
+            return true;
+        }
         if (cmd.getName().equalsIgnoreCase("clearcooldowns")) {
             Player target;
             if (args.length > 0) {
@@ -871,6 +930,406 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         target.getWorld().playSound(target.getLocation(), Sound.ENTITY_ITEM_BREAK, 1.0f, 0.8f);
         target.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 20, 0.4, 0.6, 0.4, 0.1);
         target.sendMessage(Component.text("Gluttony forced you to drop your item!", NamedTextColor.YELLOW));
+    }
+
+    // ---------------- Events ----------------
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command cmd, String alias, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("events") && args.length == 1) {
+            List<String> options = new ArrayList<>(EVENT_WEAPONS);
+            options.add("stop");
+            String prefix = args[0].toLowerCase();
+            options.removeIf(o -> !o.startsWith(prefix));
+            return options;
+        }
+        return null;
+    }
+
+    private void announce(String message) {
+        Component body = LegacyComponentSerializer.legacyAmpersand().deserialize(message)
+                .colorIfAbsent(NamedTextColor.YELLOW);
+        getServer().broadcast(Component.text("[Announcement] ", NamedTextColor.GOLD)
+                .decoration(TextDecoration.BOLD, true)
+                .append(body));
+        Title title = Title.title(
+                Component.text("Announcement", NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true), body);
+        for (Player p : getServer().getOnlinePlayers()) {
+            p.showTitle(title);
+            p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_PLING, 1.0f, 1.0f);
+        }
+    }
+
+    private void handleEventsCommand(CommandSender sender, String[] args) {
+        if (args.length == 0) {
+            sender.sendMessage(Component.text("Usage: /events <" + String.join("|", EVENT_WEAPONS) + "|stop>",
+                    NamedTextColor.RED));
+            return;
+        }
+        String arg = args[0].toLowerCase();
+
+        if (arg.equals("stop")) {
+            if (activeEvent == null) {
+                sender.sendMessage(Component.text("There is no event running.", NamedTextColor.RED));
+                return;
+            }
+            restoreArena(activeEvent);
+            getServer().broadcast(Component.text("The event was cancelled.", NamedTextColor.GRAY));
+            return;
+        }
+
+        if (!(sender instanceof Player player)) {
+            sender.sendMessage("Only players can start an event, because it is built where you stand.");
+            return;
+        }
+        if (!EVENT_WEAPONS.contains(arg)) {
+            player.sendMessage(Component.text("Unknown weapon: " + arg, NamedTextColor.RED));
+            return;
+        }
+        startEvent(player, arg);
+    }
+
+    private ItemStack makeEventWeapon(String key) {
+        return switch (key) {
+            case "wrath" -> createWrath();
+            case "patience" -> createPatience();
+            case "sloth" -> createSloth();
+            case "diligence" -> createDiligence();
+            case "envy" -> createEnvy();
+            case "charity" -> createCharity();
+            case "gluttony" -> createGluttony();
+            case "greed" -> createGreed();
+            case "temperance" -> createTemperance();
+            case "pride" -> createPride();
+            default -> null;
+        };
+    }
+
+    private Theme themeFor(String key) {
+        return switch (key) {
+            case "wrath" -> new Theme(Material.NETHER_BRICKS, Material.RED_NETHER_BRICKS,
+                    Material.POLISHED_BLACKSTONE_BRICKS, Material.CRYING_OBSIDIAN, Material.SHROOMLIGHT,
+                    NamedTextColor.DARK_RED, new EntityType[]{EntityType.WITHER_SKELETON, EntityType.BLAZE});
+            case "patience" -> new Theme(Material.WHITE_CONCRETE, Material.LIGHT_BLUE_CONCRETE,
+                    Material.QUARTZ_BRICKS, Material.QUARTZ_PILLAR, Material.SEA_LANTERN,
+                    NamedTextColor.AQUA, new EntityType[]{EntityType.HUSK, EntityType.SPIDER});
+            case "sloth" -> new Theme(Material.MOSS_BLOCK, Material.MOSSY_COBBLESTONE,
+                    Material.MOSSY_STONE_BRICKS, Material.MUD_BRICKS, Material.SHROOMLIGHT,
+                    NamedTextColor.DARK_GREEN, new EntityType[]{EntityType.HUSK, EntityType.CAVE_SPIDER});
+            case "diligence" -> new Theme(Material.SANDSTONE, Material.CUT_SANDSTONE,
+                    Material.SMOOTH_SANDSTONE, Material.CHISELED_SANDSTONE, Material.GLOWSTONE,
+                    NamedTextColor.GOLD, new EntityType[]{EntityType.HUSK, EntityType.VINDICATOR});
+            case "envy" -> new Theme(Material.END_STONE_BRICKS, Material.PURPUR_BLOCK,
+                    Material.PURPUR_PILLAR, Material.OBSIDIAN, Material.SEA_LANTERN,
+                    NamedTextColor.DARK_PURPLE, new EntityType[]{EntityType.ENDERMITE, EntityType.PILLAGER});
+            case "charity" -> new Theme(Material.QUARTZ_BLOCK, Material.SMOOTH_QUARTZ,
+                    Material.QUARTZ_BRICKS, Material.CHISELED_QUARTZ_BLOCK, Material.GLOWSTONE,
+                    NamedTextColor.WHITE, new EntityType[]{EntityType.VINDICATOR, EntityType.PILLAGER});
+            case "gluttony" -> new Theme(Material.BROWN_MUSHROOM_BLOCK, Material.RED_MUSHROOM_BLOCK,
+                    Material.MUSHROOM_STEM, Material.MUSHROOM_STEM, Material.SHROOMLIGHT,
+                    NamedTextColor.YELLOW, new EntityType[]{EntityType.SPIDER, EntityType.HUSK});
+            case "greed" -> new Theme(Material.GILDED_BLACKSTONE, Material.POLISHED_BLACKSTONE,
+                    Material.POLISHED_BLACKSTONE_BRICKS, Material.GOLD_BLOCK, Material.GLOWSTONE,
+                    NamedTextColor.GOLD, new EntityType[]{EntityType.VINDICATOR, EntityType.BLAZE});
+            case "temperance" -> new Theme(Material.PRISMARINE_BRICKS, Material.DARK_PRISMARINE,
+                    Material.PRISMARINE, Material.DARK_PRISMARINE, Material.SEA_LANTERN,
+                    NamedTextColor.BLUE, new EntityType[]{EntityType.HUSK, EntityType.SPIDER});
+            case "pride" -> new Theme(Material.PURPUR_BLOCK, Material.AMETHYST_BLOCK,
+                    Material.PURPUR_PILLAR, Material.CRYING_OBSIDIAN, Material.SEA_LANTERN,
+                    NamedTextColor.LIGHT_PURPLE, new EntityType[]{EntityType.VINDICATOR, EntityType.PILLAGER, EntityType.HUSK});
+            default -> null;
+        };
+    }
+
+    private void startEvent(Player starter, String key) {
+        if (activeEvent != null) {
+            starter.sendMessage(Component.text("An event is already running. Use /events stop to cancel it.",
+                    NamedTextColor.RED));
+            return;
+        }
+        ItemStack reward = makeEventWeapon(key);
+        Theme theme = themeFor(key);
+        if (reward == null || theme == null) {
+            starter.sendMessage(Component.text("Unknown weapon: " + key, NamedTextColor.RED));
+            return;
+        }
+
+        ArenaEvent ev = new ArenaEvent();
+        ev.key = key;
+        ev.name = key.substring(0, 1).toUpperCase() + key.substring(1);
+        ev.theme = theme;
+        ev.reward = reward;
+        Location loc = starter.getLocation();
+        ev.world = loc.getWorld();
+        ev.cx = loc.getBlockX();
+        ev.cz = loc.getBlockZ();
+        ev.cy = loc.getBlockY() - 1;
+
+        buildArena(ev);
+        activeEvent = ev;
+
+        // The pedestal is built where you stood, so step aside
+        starter.teleport(new Location(ev.world, ev.cx + 5.5, ev.cy + 1, ev.cz + 0.5, 90f, 0f));
+
+        getServer().broadcast(Component.text(starter.getName(), NamedTextColor.WHITE)
+                .append(Component.text(" has awakened the trial of ", theme.color()))
+                .append(Component.text(ev.name, theme.color()).decoration(TextDecoration.BOLD, true))
+                .append(Component.text("! Clear every wave to claim it.", theme.color())));
+
+        ev.task = new BukkitRunnable() {
+            @Override
+            public void run() {
+                tickEvent(ev);
+            }
+        }.runTaskTimer(this, 40L, 20L);
+    }
+
+    private void buildArena(ArenaEvent ev) {
+        World w = ev.world;
+        Theme t = ev.theme;
+        int R = ARENA_RADIUS;
+
+        for (int dx = -R; dx <= R; dx++) {
+            for (int dz = -R; dz <= R; dz++) {
+                double dist = Math.sqrt(dx * dx + dz * dz);
+                if (dist > R) continue;
+                int x = ev.cx + dx;
+                int z = ev.cz + dz;
+
+                // Remember what was here so it can be restored later
+                for (int y = ev.cy - 3; y <= ev.cy + 9; y++) {
+                    ev.saved.add(w.getBlockAt(x, y, z).getState());
+                }
+
+                // Fill gaps under the floor
+                for (int y = ev.cy - 3; y < ev.cy; y++) {
+                    Block b = w.getBlockAt(x, y, z);
+                    if (!b.getType().isSolid()) b.setType(t.floor(), false);
+                }
+                // Checkered floor
+                w.getBlockAt(x, ev.cy, z).setType(((dx + dz) & 1) == 0 ? t.floor() : t.floorAlt(), false);
+                // Clear the space above
+                for (int y = ev.cy + 1; y <= ev.cy + 9; y++) {
+                    w.getBlockAt(x, y, z).setType(Material.AIR, false);
+                }
+                // Outer wall
+                if (dist > R - 1.2) {
+                    for (int y = ev.cy + 1; y <= ev.cy + 4; y++) {
+                        boolean lit = y == ev.cy + 4 && ((dx + dz) & 1) == 0;
+                        w.getBlockAt(x, y, z).setType(lit ? t.light() : t.wall(), false);
+                    }
+                }
+            }
+        }
+
+        // Four lit pillars
+        int[][] corners = {{6, 6}, {6, -6}, {-6, 6}, {-6, -6}};
+        for (int[] c : corners) {
+            for (int y = ev.cy + 1; y <= ev.cy + 6; y++) {
+                w.getBlockAt(ev.cx + c[0], y, ev.cz + c[1]).setType(t.pillar(), false);
+            }
+            w.getBlockAt(ev.cx + c[0], ev.cy + 7, ev.cz + c[1]).setType(t.light(), false);
+        }
+
+        // Pedestal: a 3x3 base with a locked block on top
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                Block b = w.getBlockAt(ev.cx + dx, ev.cy + 1, ev.cz + dz);
+                b.setType(t.wall(), false);
+                ev.protectedBlocks.add(b);
+            }
+        }
+        Block top = w.getBlockAt(ev.cx, ev.cy + 2, ev.cz);
+        top.setType(Material.BEDROCK, false); // locked
+        ev.protectedBlocks.add(top);
+        ev.pedestalTop = top;
+
+        // The weapon floating above the pedestal
+        Location displayLoc = new Location(w, ev.cx + 0.5, ev.cy + 3.3, ev.cz + 0.5);
+        ev.display = w.spawn(displayLoc, ItemDisplay.class, d -> {
+            d.setItemStack(ev.reward);
+            d.setBillboard(Display.Billboard.VERTICAL);
+            d.setGlowing(true);
+        });
+    }
+
+    private void tickEvent(ArenaEvent ev) {
+        if (ev.ended) return;
+
+        Location top = ev.pedestalTop.getLocation().add(0.5, 1.5, 0.5);
+        if (ev.unlocked) {
+            ev.world.spawnParticle(Particle.TOTEM_OF_UNDYING, top, 6, 0.4, 0.5, 0.4, 0.02);
+            return;
+        }
+        ev.world.spawnParticle(Particle.END_ROD, top, 2, 0.4, 0.5, 0.4, 0.02);
+
+        if (ev.waveActive) {
+            ev.mobs.removeIf(id -> {
+                Entity e = getServer().getEntity(id);
+                return e == null || !e.isValid();
+            });
+            if (ev.mobs.isEmpty()) {
+                ev.waveActive = false;
+                if (ev.wave >= EVENT_WAVES) {
+                    unlockEvent(ev);
+                } else {
+                    ev.countdown = WAVE_DELAY_SECONDS;
+                    notifyNearby(ev, Component.text("Wave " + ev.wave + " cleared!", ev.theme.color()),
+                            Component.text("Next wave in " + WAVE_DELAY_SECONDS + " seconds", NamedTextColor.GRAY));
+                }
+            }
+        } else {
+            ev.countdown--;
+            if (ev.countdown <= 0) spawnWave(ev);
+        }
+    }
+
+    private void spawnWave(ArenaEvent ev) {
+        ev.wave++;
+        ev.waveActive = true;
+        int count = WAVE_FIRST_SIZE + WAVE_SIZE_GROWTH * (ev.wave - 1);
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+
+        for (int i = 0; i < count; i++) {
+            double angle = rnd.nextDouble() * 2 * Math.PI;
+            double dist = ARENA_RADIUS - 3 + rnd.nextDouble() * 1.5;
+            Location spawn = new Location(ev.world,
+                    ev.cx + 0.5 + Math.cos(angle) * dist, ev.cy + 1, ev.cz + 0.5 + Math.sin(angle) * dist);
+            EntityType type = ev.theme.mobs()[rnd.nextInt(ev.theme.mobs().length)];
+            Entity e = ev.world.spawnEntity(spawn, type);
+            if (e instanceof LivingEntity le) le.setRemoveWhenFarAway(false);
+            ev.mobs.add(e.getUniqueId());
+            ev.world.spawnParticle(Particle.POOF, spawn.clone().add(0, 1, 0), 6, 0.3, 0.5, 0.3, 0.02);
+        }
+        notifyNearby(ev, Component.text("Wave " + ev.wave + " / " + EVENT_WAVES, ev.theme.color()),
+                Component.text(count + " enemies", NamedTextColor.GRAY));
+    }
+
+    private void unlockEvent(ArenaEvent ev) {
+        ev.unlocked = true;
+        ev.pedestalTop.setType(Material.GOLD_BLOCK, false);
+        getServer().broadcast(Component.text("The pedestal of ", NamedTextColor.GOLD)
+                .append(Component.text(ev.name, ev.theme.color()).decoration(TextDecoration.BOLD, true))
+                .append(Component.text(" is unlocked! The first person to right-click it claims the weapon!",
+                        NamedTextColor.GOLD)));
+        for (Player p : ev.world.getPlayers()) {
+            p.playSound(p.getLocation(), Sound.BLOCK_BEACON_ACTIVATE, 1.0f, 1.2f);
+        }
+    }
+
+    private void notifyNearby(ArenaEvent ev, Component title, Component subtitle) {
+        Location c = new Location(ev.world, ev.cx, ev.cy, ev.cz);
+        for (Player p : ev.world.getPlayers()) {
+            if (p.getLocation().distanceSquared(c) <= 60 * 60) {
+                p.showTitle(Title.title(title, subtitle));
+            }
+        }
+    }
+
+    @EventHandler
+    public void onPedestalClick(PlayerInteractEvent event) {
+        ArenaEvent ev = activeEvent;
+        if (ev == null || ev.ended) return;
+        if (event.getHand() != EquipmentSlot.HAND || event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        Block clicked = event.getClickedBlock();
+        if (clicked == null || !ev.protectedBlocks.contains(clicked)) return;
+
+        event.setCancelled(true);
+        Player player = event.getPlayer();
+        if (!ev.unlocked) {
+            player.sendActionBar(Component.text("Locked. Clear all " + EVENT_WAVES + " waves first (wave "
+                    + Math.max(ev.wave, 1) + " of " + EVENT_WAVES + ")", NamedTextColor.RED));
+            return;
+        }
+        claimEvent(ev, player);
+    }
+
+    private void claimEvent(ArenaEvent ev, Player player) {
+        ev.ended = true;
+        if (ev.task != null) ev.task.cancel();
+
+        Map<Integer, ItemStack> leftover = player.getInventory().addItem(ev.reward.clone());
+        leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
+        if (ev.display != null && ev.display.isValid()) ev.display.remove();
+
+        Component name = Component.text(ev.name, ev.theme.color()).decoration(TextDecoration.BOLD, true);
+        getServer().broadcast(Component.text("★ ", NamedTextColor.GOLD)
+                .append(Component.text(player.getName(), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true))
+                .append(Component.text(" has claimed ", NamedTextColor.GOLD))
+                .append(name)
+                .append(Component.text("!", NamedTextColor.GOLD)));
+
+        Title title = Title.title(Component.text(ev.name + " claimed!", ev.theme.color()),
+                Component.text("by " + player.getName(), NamedTextColor.WHITE));
+        for (Player p : getServer().getOnlinePlayers()) {
+            p.showTitle(title);
+            p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+        }
+        Location top = ev.pedestalTop.getLocation().add(0.5, 1.5, 0.5);
+        ev.world.spawnParticle(Particle.TOTEM_OF_UNDYING, top, 80, 1.0, 1.0, 1.0, 0.3);
+
+        player.sendMessage(Component.text("The arena will collapse in 30 seconds.", NamedTextColor.GRAY));
+        getServer().getScheduler().runTaskLater(this, () -> restoreArena(ev), ARENA_RESTORE_DELAY_TICKS);
+    }
+
+    // Puts the world back the way it was and removes the event
+    private void restoreArena(ArenaEvent ev) {
+        if (ev.restored) return;
+        ev.restored = true;
+        ev.ended = true;
+        if (ev.task != null) ev.task.cancel();
+
+        for (UUID id : ev.mobs) {
+            Entity e = getServer().getEntity(id);
+            if (e != null) e.remove();
+        }
+        ev.mobs.clear();
+        if (ev.display != null && ev.display.isValid()) ev.display.remove();
+
+        for (BlockState st : ev.saved) {
+            st.update(true, false);
+        }
+        ev.saved.clear();
+        ev.protectedBlocks.clear();
+
+        // Anyone still standing in the old arena gets lifted out of the ground
+        double limit = (ARENA_RADIUS + 1) * (ARENA_RADIUS + 1);
+        for (Player p : ev.world.getPlayers()) {
+            double dx = p.getLocation().getX() - ev.cx;
+            double dz = p.getLocation().getZ() - ev.cz;
+            if (dx * dx + dz * dz > limit) continue;
+            if (p.getLocation().getBlock().getType().isSolid()
+                    || p.getLocation().clone().add(0, 1, 0).getBlock().getType().isSolid()) {
+                int y = ev.world.getHighestBlockYAt(p.getLocation());
+                Location safe = p.getLocation();
+                safe.setY(y + 1);
+                p.teleport(safe);
+            }
+        }
+        if (activeEvent == ev) activeEvent = null;
+    }
+
+    @EventHandler
+    public void onArenaBreak(BlockBreakEvent event) {
+        ArenaEvent ev = activeEvent;
+        if (ev != null && ev.protectedBlocks.contains(event.getBlock())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler
+    public void onArenaExplode(EntityExplodeEvent event) {
+        ArenaEvent ev = activeEvent;
+        if (ev != null) event.blockList().removeIf(ev.protectedBlocks::contains);
+    }
+
+    @EventHandler
+    public void onArenaMobDeath(EntityDeathEvent event) {
+        ArenaEvent ev = activeEvent;
+        if (ev != null && ev.mobs.contains(event.getEntity().getUniqueId())) {
+            event.getDrops().clear();
+            event.setDroppedExp(0);
+        }
     }
 
     // ---------------- Dogs ----------------
