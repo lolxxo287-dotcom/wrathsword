@@ -41,6 +41,11 @@ import java.util.List;
 import org.bukkit.World;
 import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.entity.Fireball;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.title.Title;
 import org.bukkit.block.Block;
@@ -115,13 +120,26 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final double GLUTTONY_DISARM_RANGE = 30.0;          // blocks
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
+    // ---- Sins & Virtues (the Games) ----
+    private static final String GAMES_HOST = "RyzetheMC";       // the only player who can see/use /games
+    private static final int SIN_SPEED_AMP = 1;                 // permanent Speed 2
+    private static final int SIN_STRENGTH_AMP = 0;              // permanent Strength 1
+    private static final int VIRTUE_REGEN_AMP = 0;              // permanent Regeneration 1
+    private static final int VIRTUE_HEALTH_BOOST_AMP = 1;       // permanent Health Boost 2 (+4 hearts)
+    private static final int POWER_DURATION_TICKS = 200;        // wings / horns last 10 seconds
+    private static final int HORN_STRENGTH_AMP = 2;             // Strength 3 while horned
+    private static final long POWER_COOLDOWN_MS = 60000;        // 60 seconds between uses of each power
+    private static final long FIREBALL_COOLDOWN_MS = 500;       // shift + left-click while horned
+
     // ---- Events (/events) ----
-    private static final int ARENA_RADIUS = 20;                // arena is 41 blocks across
-    private static final int ARENA_WALL_HEIGHT = 8;            // wall height at the edge
-    private static final double ARENA_DOME_SLOPE = 0.3;        // how fast the roof rises toward the middle
-    private static final int ARENA_SNAPSHOT_TOP = 16;          // how high above the floor the arena is saved/restored
-    private static final int BUILD_COLUMNS_PER_TICK = 100;     // builds in pieces so the server doesn't lag
-    private static final int RESTORE_STATES_PER_TICK = 500;
+    private static final int ARENA_RADIUS = 50;                // arena is 100 blocks across
+    private static final int ARENA_WALL_HEIGHT = 30;           // wall height at the edge
+    private static final double ARENA_DOME_SLOPE = 0.4;        // roof rises to 50 blocks tall in the middle
+    private static final int ARENA_SNAPSHOT_TOP = 52;          // how high above the floor the arena is saved/restored
+    private static final int BUILD_COLUMNS_PER_TICK = 40;      // builds in pieces so the server doesn't lag
+    private static final int RESTORE_COLUMNS_PER_TICK = 30;
+    private static final double WAVE_SPAWN_MIN = 22.0;         // enemies spawn this far from the pedestal...
+    private static final double WAVE_SPAWN_RANGE = 12.0;       // ...plus up to this much more
     private static final int EVENT_WAVES = 5;
     private static final int WAVE_FIRST_SIZE = 10;             // enemies in wave 1
     private static final int WAVE_SIZE_GROWTH = 5;             // extra enemies each wave
@@ -202,7 +220,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         ItemStack reward;
         World world;
         int cx, cy, cz;                       // cy is the floor level
-        final List<BlockState> saved = new ArrayList<>();
+        final List<int[]> savedColumns = new ArrayList<>();       // {dx, dz}
+        final List<BlockData[]> savedData = new ArrayList<>();    // the blocks in each column
+        final List<BlockState> savedStates = new ArrayList<>();   // blocks with contents (chests, signs...)
         final Set<Block> protectedBlocks = new HashSet<>();
         Block pedestalTop;
         ItemDisplay display;
@@ -219,6 +239,16 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     }
 
     private ArenaEvent activeEvent = null;
+
+    private boolean gamesActive = false;
+    private final Map<UUID, String> powers = new HashMap<>();   // SIN, VIRTUE or ARCHANGEL
+    private final Set<UUID> powerActive = new HashSet<>();
+    private final Map<UUID, Long> wingCooldowns = new HashMap<>();
+    private final Map<UUID, Long> hornCooldowns = new HashMap<>();
+    private final Map<UUID, Long> fireballCooldowns = new HashMap<>();
+    private final Map<UUID, BukkitTask> wingTasks = new HashMap<>();
+    private final Map<UUID, BukkitTask> hornTasks = new HashMap<>();
+    private final Map<UUID, Boolean> wingHadFlight = new HashMap<>();
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -268,6 +298,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         temperanceKey = new NamespacedKey(this, "temperance_scythe");
         prideKey = new NamespacedKey(this, "pride_helmet");
         dogsKey = new NamespacedKey(this, "dogs_rod");
+        loadGames();
+        getServer().getScheduler().runTaskTimer(this, this::tickPowers, 5L, 5L);
+        getServer().getOnlinePlayers().forEach(this::grantHostPermission);
         getServer().getScheduler().runTaskTimer(this, this::tickPride, PRIDE_CHECK_TICKS, PRIDE_CHECK_TICKS);
         gluttonyKey = new NamespacedKey(this, "gluttony_crossbow");
         getServer().getScheduler().runTaskTimer(this, this::tickCharity, 5L, 5L);
@@ -285,6 +318,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         getServer().getOnlinePlayers().forEach(this::removeCharity);
         getServer().getOnlinePlayers().forEach(this::removePride);
         if (activeEvent != null) restoreArenaNow(activeEvent);
+        new ArrayList<>(wingTasks.keySet()).forEach(this::endWings);
+        new ArrayList<>(hornTasks.keySet()).forEach(this::endHorns);
     }
 
     private ItemStack createWrath() {
@@ -499,6 +534,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         greedDisarmCooldowns.remove(id);   // Greed disarm
         waveCooldowns.remove(id);          // Temperance wave
         pillarCooldowns.remove(id);        // Temperance pillars
+        wingCooldowns.remove(id);          // Virtue wings
+        hornCooldowns.remove(id);          // Sin horns
         gluttonyBeamCooldowns.remove(id);  // Gluttony beam
         gluttonyDisarmCooldowns.remove(id); // Gluttony disarm
     }
@@ -556,6 +593,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("games")) {
+            // Hidden command: only RyzetheMC. Everyone else is told it doesn't exist.
+            if (!(sender instanceof Player host) || !host.getName().equalsIgnoreCase(GAMES_HOST)) {
+                sender.sendMessage(Component.text("Unknown command. Type \"/help\" for help."));
+                return true;
+            }
+            handleGames(host, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("archangel")) {
+            handleArchangel(sender, args);
+            return true;
+        }
         if (cmd.getName().equalsIgnoreCase("announce")) {
             if (args.length == 0) {
                 sender.sendMessage(Component.text("Usage: /announce <message>", NamedTextColor.RED));
@@ -761,6 +811,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         lookTargets.remove(id);
         lookTicks.remove(id);
         removePride(event.getPlayer());
+        endWings(id);
+        endHorns(id);
+        wingCooldowns.remove(id);
+        hornCooldowns.remove(id);
+        fireballCooldowns.remove(id);
         removeMinions(id);
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
@@ -943,6 +998,374 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         target.sendMessage(Component.text("Gluttony forced you to drop your item!", NamedTextColor.YELLOW));
     }
 
+    // ---------------- Sins & Virtues ----------------
+
+    private void grantHostPermission(Player p) {
+        if (p.getName().equalsIgnoreCase(GAMES_HOST)) {
+            p.addAttachment(this, "wrath.games", true);
+            p.updateCommands(); // makes /games show up for them
+        }
+    }
+
+    private void loadGames() {
+        gamesActive = getConfig().getBoolean("games.active", false);
+        ConfigurationSection sec = getConfig().getConfigurationSection("powers");
+        if (sec == null) return;
+        for (String key : sec.getKeys(false)) {
+            try {
+                String value = sec.getString(key);
+                if (value != null) powers.put(UUID.fromString(key), value);
+            } catch (IllegalArgumentException ignored) {
+                // skip a bad entry
+            }
+        }
+    }
+
+    private void saveGames() {
+        getConfig().set("games.active", gamesActive);
+        getConfig().set("powers", null);
+        for (Map.Entry<UUID, String> e : powers.entrySet()) {
+            getConfig().set("powers." + e.getKey(), e.getValue());
+        }
+        saveConfig();
+    }
+
+    private void handleGames(Player host, String[] args) {
+        if (args.length == 0) {
+            host.sendMessage(Component.text("Usage: /games <start|end>", NamedTextColor.RED));
+            return;
+        }
+        switch (args[0].toLowerCase()) {
+            case "start" -> startGames(host);
+            case "end" -> endGames(host);
+            default -> host.sendMessage(Component.text("Usage: /games <start|end>", NamedTextColor.RED));
+        }
+    }
+
+    private void startGames(Player host) {
+        if (gamesActive) {
+            host.sendMessage(Component.text("The Games are already running.", NamedTextColor.RED));
+            return;
+        }
+        gamesActive = true;
+        for (Player p : getServer().getOnlinePlayers()) {
+            if (!powers.containsKey(p.getUniqueId())) assignRandomPower(p);
+            else announcePower(p, powers.get(p.getUniqueId()));
+        }
+        saveGames();
+        Title title = Title.title(Component.text("THE GAMES BEGIN", NamedTextColor.DARK_RED)
+                .decoration(TextDecoration.BOLD, true), Component.text("Sins or Virtues. Choose your fate.", NamedTextColor.GRAY));
+        for (Player p : getServer().getOnlinePlayers()) {
+            p.showTitle(title);
+            p.playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.8f, 1.0f);
+        }
+        getServer().broadcast(Component.text("The Games have begun.", NamedTextColor.DARK_RED));
+    }
+
+    private void endGames(Player host) {
+        if (!gamesActive) {
+            host.sendMessage(Component.text("The Games aren't running.", NamedTextColor.RED));
+            return;
+        }
+        gamesActive = false;
+        powers.clear();
+        for (Player p : getServer().getOnlinePlayers()) {
+            endWings(p.getUniqueId());
+            endHorns(p.getUniqueId());
+            clearPowerEffects(p);
+        }
+        powerActive.clear();
+        saveGames();
+        getServer().broadcast(Component.text("The Games have ended.", NamedTextColor.GRAY));
+    }
+
+    private void assignRandomPower(Player p) {
+        String power = java.util.concurrent.ThreadLocalRandom.current().nextBoolean() ? "SIN" : "VIRTUE";
+        powers.put(p.getUniqueId(), power);
+        saveGames();
+        announcePower(p, power);
+    }
+
+    private void announcePower(Player p, String power) {
+        Component name;
+        String hint;
+        switch (power) {
+            case "SIN" -> {
+                name = Component.text("SINS", NamedTextColor.DARK_RED);
+                hint = "Permanent Speed and Strength. Press F to grow horns.";
+            }
+            case "ARCHANGEL" -> {
+                name = Component.text("ARCHANGEL", NamedTextColor.LIGHT_PURPLE);
+                hint = "Both powers. F grows wings, Shift + F grows horns.";
+            }
+            default -> {
+                name = Component.text("VIRTUES", NamedTextColor.WHITE);
+                hint = "Permanent Regeneration and Health Boost. Press F to grow wings.";
+            }
+        }
+        p.showTitle(Title.title(name.decoration(TextDecoration.BOLD, true),
+                Component.text(hint, NamedTextColor.GRAY)));
+        p.sendMessage(Component.text("Your power: ", NamedTextColor.GRAY).append(name));
+    }
+
+    private void handleArchangel(CommandSender sender, String[] args) {
+        if (args.length < 2) {
+            sender.sendMessage(Component.text("Usage: /archangel <give|remove> <player>", NamedTextColor.RED));
+            return;
+        }
+        Player target = getServer().getPlayerExact(args[1]);
+        if (target == null) {
+            sender.sendMessage(Component.text("Player not found: " + args[1], NamedTextColor.RED));
+            return;
+        }
+        UUID id = target.getUniqueId();
+        switch (args[0].toLowerCase()) {
+            case "give" -> {
+                powers.put(id, "ARCHANGEL");
+                saveGames();
+                if (gamesActive) {
+                    announcePower(target, "ARCHANGEL");
+                } else {
+                    target.sendMessage(Component.text("You were chosen as ARCHANGEL. It awakens when the Games begin.",
+                            NamedTextColor.LIGHT_PURPLE));
+                }
+                sender.sendMessage(Component.text(target.getName() + " is now an Archangel.", NamedTextColor.GREEN));
+            }
+            case "remove" -> {
+                powers.remove(id);
+                endWings(id);
+                endHorns(id);
+                clearPowerEffects(target);
+                if (gamesActive) assignRandomPower(target);
+                else saveGames();
+                sender.sendMessage(Component.text("Removed " + target.getName() + "'s Archangel power.", NamedTextColor.GREEN));
+            }
+            default -> sender.sendMessage(Component.text("Usage: /archangel <give|remove> <player>", NamedTextColor.RED));
+        }
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent event) {
+        Player p = event.getPlayer();
+        grantHostPermission(p);
+        if (gamesActive && !powers.containsKey(p.getUniqueId())) {
+            assignRandomPower(p);
+        }
+    }
+
+    // Keeps the permanent effects going while the Games are on
+    private void tickPowers() {
+        for (Player p : getServer().getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            String power = gamesActive ? powers.get(id) : null;
+            if (power == null) {
+                if (powerActive.remove(id)) clearPowerEffects(p);
+                continue;
+            }
+            powerActive.add(id);
+            boolean sin = power.equals("SIN") || power.equals("ARCHANGEL");
+            boolean virtue = power.equals("VIRTUE") || power.equals("ARCHANGEL");
+            if (sin) {
+                applyCharityEffect(p, PotionEffectType.SPEED, SIN_SPEED_AMP);
+                applyCharityEffect(p, PotionEffectType.STRENGTH, SIN_STRENGTH_AMP);
+            }
+            if (virtue) {
+                applyCharityEffect(p, PotionEffectType.REGENERATION, VIRTUE_REGEN_AMP);
+                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, VIRTUE_HEALTH_BOOST_AMP);
+            }
+        }
+    }
+
+    // Only removes the permanent (infinite) effects the powers gave
+    private void clearPowerEffects(Player p) {
+        PotionEffectType[] types = {PotionEffectType.SPEED, PotionEffectType.STRENGTH,
+                PotionEffectType.REGENERATION, PotionEffectType.HEALTH_BOOST};
+        for (PotionEffectType type : types) {
+            PotionEffect current = p.getPotionEffect(type);
+            if (current != null && current.getDuration() == PotionEffect.INFINITE_DURATION) {
+                p.removePotionEffect(type);
+            }
+        }
+    }
+
+    // F key (swap hands) uses your power
+    @EventHandler
+    public void onPowerKey(PlayerSwapHandItemsEvent event) {
+        Player p = event.getPlayer();
+        String power = gamesActive ? powers.get(p.getUniqueId()) : null;
+        if (power == null) return;
+        event.setCancelled(true);
+        switch (power) {
+            case "SIN" -> hornPower(p);
+            case "VIRTUE" -> wingPower(p);
+            case "ARCHANGEL" -> {
+                if (p.isSneaking()) hornPower(p);
+                else wingPower(p);
+            }
+            default -> { }
+        }
+    }
+
+    private void wingPower(Player p) {
+        UUID id = p.getUniqueId();
+        if (wingTasks.containsKey(id)) {
+            endWings(id); // press again to land early
+            return;
+        }
+        long now = System.currentTimeMillis();
+        Long last = wingCooldowns.get(id);
+        if (last != null && now - last < POWER_COOLDOWN_MS) {
+            sendCooldown(p, "Wings", POWER_COOLDOWN_MS - (now - last));
+            return;
+        }
+        wingCooldowns.put(id, now);
+
+        wingHadFlight.put(id, p.getAllowFlight());
+        p.setAllowFlight(true);
+        p.setFlying(true);
+        p.setVelocity(p.getVelocity().setY(0.5));
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_FLAP, 1.0f, 1.2f);
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || p.isDead() || ticks >= POWER_DURATION_TICKS) {
+                    endWings(id);
+                    return;
+                }
+                drawWings(p);
+                ticks += 2;
+            }
+        }.runTaskTimer(this, 0L, 2L);
+        wingTasks.put(id, task);
+    }
+
+    private void endWings(UUID id) {
+        BukkitTask task = wingTasks.remove(id);
+        if (task != null) task.cancel();
+        Boolean had = wingHadFlight.remove(id);
+        Player p = getServer().getPlayer(id);
+        if (p == null || task == null) return;
+        if (had != null && !had && p.getGameMode() != GameMode.CREATIVE && p.getGameMode() != GameMode.SPECTATOR) {
+            p.setFlying(false);
+            p.setAllowFlight(false);
+        }
+        p.setFallDistance(0f);
+        noFall.add(id);
+        getServer().getScheduler().runTaskLater(this, () -> noFall.remove(id), 200L);
+    }
+
+    private void hornPower(Player p) {
+        UUID id = p.getUniqueId();
+        if (hornTasks.containsKey(id)) return; // already horned
+        long now = System.currentTimeMillis();
+        Long last = hornCooldowns.get(id);
+        if (last != null && now - last < POWER_COOLDOWN_MS) {
+            sendCooldown(p, "Horns", POWER_COOLDOWN_MS - (now - last));
+            return;
+        }
+        hornCooldowns.put(id, now);
+
+        p.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, POWER_DURATION_TICKS, HORN_STRENGTH_AMP, false, true));
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.6f);
+        p.sendActionBar(Component.text("Horns grown. Shift + left-click shoots fireballs.", NamedTextColor.DARK_RED));
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || p.isDead() || ticks >= POWER_DURATION_TICKS) {
+                    endHorns(id);
+                    return;
+                }
+                drawHorns(p);
+                ticks += 2;
+            }
+        }.runTaskTimer(this, 0L, 2L);
+        hornTasks.put(id, task);
+    }
+
+    private void endHorns(UUID id) {
+        BukkitTask task = hornTasks.remove(id);
+        if (task != null) task.cancel();
+    }
+
+    // Shift + left-click while horned shoots a fireball
+    @EventHandler
+    public void onFireballClick(PlayerInteractEvent event) {
+        if (event.getAction() != Action.LEFT_CLICK_AIR && event.getAction() != Action.LEFT_CLICK_BLOCK) return;
+        if (event.getHand() != EquipmentSlot.HAND) return;
+        Player p = event.getPlayer();
+        UUID id = p.getUniqueId();
+        if (!p.isSneaking() || !hornTasks.containsKey(id)) return;
+
+        event.setCancelled(true); // don't break blocks while shooting
+        long now = System.currentTimeMillis();
+        Long last = fireballCooldowns.get(id);
+        if (last != null && now - last < FIREBALL_COOLDOWN_MS) return;
+        fireballCooldowns.put(id, now);
+
+        Vector dir = p.getEyeLocation().getDirection().normalize();
+        Fireball fb = p.launchProjectile(Fireball.class, dir.clone().multiply(1.5));
+        fb.setDirection(dir);
+        fb.setYield(1.5f);
+        fb.setIsIncendiary(false);
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_BLAZE_SHOOT, 1.0f, 0.8f);
+    }
+
+    // Feathered wings behind the player (particles, so everyone sees them)
+    private void drawWings(Player p) {
+        Location base = p.getLocation();
+        double yaw = Math.toRadians(base.getYaw());
+        double backX = Math.sin(yaw);
+        double backZ = -Math.cos(yaw);
+        double rightX = -Math.cos(yaw);
+        double rightZ = -Math.sin(yaw);
+        Particle.DustOptions white = new Particle.DustOptions(Color.WHITE, 1.1f);
+        double[] angles = {-25, 0, 25, 50, 70};
+        double[] lengths = {1.3, 1.6, 1.8, 1.6, 1.2};
+
+        for (int side = -1; side <= 1; side += 2) {
+            for (int k = 0; k < angles.length; k++) {
+                double th = Math.toRadians(angles[k]);
+                for (double s = 0.25; s <= lengths[k]; s += 0.25) {
+                    double lat = 0.2 + s * Math.cos(th);
+                    double up = 1.35 + s * Math.sin(th);
+                    double back = 0.3 + s * 0.15;
+                    Location pt = base.clone().add(
+                            rightX * lat * side + backX * back, up, rightZ * lat * side + backZ * back);
+                    p.getWorld().spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, white);
+                }
+            }
+        }
+    }
+
+    // Two curved red horns on the head
+    private void drawHorns(Player p) {
+        Location base = p.getLocation();
+        double yaw = Math.toRadians(base.getYaw());
+        double rightX = -Math.cos(yaw);
+        double rightZ = -Math.sin(yaw);
+        double fwdX = -Math.sin(yaw);
+        double fwdZ = Math.cos(yaw);
+        Particle.DustOptions red = new Particle.DustOptions(Color.fromRGB(190, 20, 20), 1.3f);
+        double headY = p.isSneaking() ? 1.5 : 1.8;
+
+        for (int side = -1; side <= 1; side += 2) {
+            for (int i = 0; i <= 6; i++) {
+                double t = i / 6.0;
+                double lat = 0.2 + 0.35 * Math.sin(t * Math.PI * 0.6);
+                double up = headY + 0.7 * t;
+                Location pt = base.clone().add(rightX * lat * side + fwdX * 0.05, up, rightZ * lat * side + fwdZ * 0.05);
+                p.getWorld().spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, red);
+                if (i == 6) p.getWorld().spawnParticle(Particle.FLAME, pt, 1, 0.02, 0.02, 0.02, 0.0);
+            }
+        }
+    }
+
     // ---------------- Events ----------------
 
     @Override
@@ -953,6 +1376,22 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             String prefix = args[0].toLowerCase();
             options.removeIf(o -> !o.startsWith(prefix));
             return options;
+        }
+        if (cmd.getName().equalsIgnoreCase("games")) {
+            if (sender instanceof Player p && p.getName().equalsIgnoreCase(GAMES_HOST) && args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("start", "end"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            return java.util.Collections.emptyList();
+        }
+        if (cmd.getName().equalsIgnoreCase("archangel")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("give", "remove"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            return null; // player names
         }
         return null;
     }
@@ -1076,6 +1515,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         ev.cx = loc.getBlockX();
         ev.cz = loc.getBlockZ();
         ev.cy = loc.getBlockY() - 1;
+        if (ev.cy - 3 < ev.world.getMinHeight() || ev.cy + ARENA_SNAPSHOT_TOP >= ev.world.getMaxHeight()) {
+            starter.sendMessage(Component.text("There isn't enough vertical space to build here. Try somewhere lower.",
+                    NamedTextColor.RED));
+            return;
+        }
         activeEvent = ev;
 
         int R = ARENA_RADIUS;
@@ -1086,7 +1530,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             }
         }
 
-        starter.sendMessage(Component.text("Building the arena...", theme.color()));
+        starter.sendMessage(Component.text("Building the arena... this takes about 10 seconds.", theme.color()));
 
         // Build a slice at a time so the server doesn't freeze
         ev.buildTask = new BukkitRunnable() {
@@ -1114,9 +1558,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         int z = ev.cz + dz;
 
         // Remember what was here so it can be restored later
-        for (int y = ev.cy - 3; y <= ev.cy + ARENA_SNAPSHOT_TOP; y++) {
-            ev.saved.add(w.getBlockAt(x, y, z).getState());
+        BlockData[] column = new BlockData[ARENA_SNAPSHOT_TOP + 4];
+        for (int i = 0; i < column.length; i++) {
+            Block b = w.getBlockAt(x, ev.cy - 3 + i, z);
+            column[i] = b.getBlockData();
+            if (hasContents(b.getType())) ev.savedStates.add(b.getState()); // keeps chest items, signs, etc.
         }
+        ev.savedColumns.add(new int[]{dx, dz});
+        ev.savedData.add(column);
 
         // Domed roof: lowest at the wall, highest in the middle
         int roofY = ev.cy + ARENA_WALL_HEIGHT + 1 + (int) Math.round((ARENA_RADIUS - dist) * ARENA_DOME_SLOPE);
@@ -1127,7 +1576,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             if (!b.getType().isSolid()) b.setType(t.floor(), false);
         }
         // Floor: checkered, with two decorative rings
-        boolean ring = (dist >= 8.5 && dist <= 9.5) || (dist >= 13.5 && dist <= 14.5);
+        boolean ring = Math.abs(dist - 12) <= 0.5 || Math.abs(dist - 22) <= 0.5
+                || Math.abs(dist - 34) <= 0.5 || Math.abs(dist - 44) <= 0.5;
         Material floor = ring ? t.pillar() : (((dx + dz) & 1) == 0 ? t.floor() : t.floorAlt());
         w.getBlockAt(x, ev.cy, z).setType(floor, false);
 
@@ -1138,7 +1588,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         // Outer wall with glowing windows
         if (dist > ARENA_RADIUS - 1.2) {
             for (int y = ev.cy + 1; y < roofY; y++) {
-                boolean lit = y == ev.cy + 4 && Math.floorMod(dx + dz, 4) == 0;
+                boolean lit = (y - ev.cy) % 10 == 4 && Math.floorMod(dx + dz, 4) == 0;
                 w.getBlockAt(x, y, z).setType(lit ? t.light() : t.wall(), false);
             }
         }
@@ -1147,65 +1597,79 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         w.getBlockAt(x, roofY, z).setType(roofLight ? t.light() : t.wall(), false);
     }
 
+    // Blocks that hold items or text, so their contents are kept when the arena is restored
+    private boolean hasContents(Material m) {
+        if (m.isAir() || m.isOccluding()) return false;
+        String n = m.name();
+        return n.contains("CHEST") || n.contains("BARREL") || n.contains("FURNACE") || n.contains("SMOKER")
+                || n.contains("HOPPER") || n.contains("DISPENSER") || n.contains("DROPPER")
+                || n.contains("SHULKER_BOX") || n.contains("BREWING_STAND") || n.contains("SIGN")
+                || n.contains("BANNER") || n.contains("SKULL") || n.endsWith("_HEAD") || n.endsWith("_BED")
+                || n.contains("LECTERN") || n.contains("JUKEBOX") || n.contains("SPAWNER")
+                || n.contains("CAMPFIRE") || n.contains("DECORATED_POT") || n.contains("BEACON")
+                || n.contains("COMMAND_BLOCK") || n.contains("CRAFTER") || n.contains("BEEHIVE")
+                || n.contains("BEE_NEST");
+    }
+
     private void finishBuild(ArenaEvent ev) {
         if (ev.restored) return;
         World w = ev.world;
         Theme t = ev.theme;
 
-        // Eight pillars holding up the roof
-        int[][] spots = {{12, 0}, {-12, 0}, {0, 12}, {0, -12}, {8, 8}, {8, -8}, {-8, 8}, {-8, -8}};
-        for (int[] c : spots) {
-            double dist = Math.hypot(c[0], c[1]);
-            int roofY = ev.cy + ARENA_WALL_HEIGHT + 1 + (int) Math.round((ARENA_RADIUS - dist) * ARENA_DOME_SLOPE);
-            for (int y = ev.cy + 1; y < roofY; y++) {
-                w.getBlockAt(ev.cx + c[0], y, ev.cz + c[1]).setType(y == ev.cy + 5 ? t.light() : t.pillar(), false);
+        // Two rings of pillars holding up the roof (8 inner, 16 outer)
+        int[][] pillarRings = {{20, 8}, {38, 16}};
+        for (int[] ring : pillarRings) {
+            for (int i = 0; i < ring[1]; i++) {
+                double angle = 2 * Math.PI * i / ring[1];
+                int px = (int) Math.round(Math.cos(angle) * ring[0]);
+                int pz = (int) Math.round(Math.sin(angle) * ring[0]);
+                double dist = Math.hypot(px, pz);
+                int roofY = ev.cy + ARENA_WALL_HEIGHT + 1 + (int) Math.round((ARENA_RADIUS - dist) * ARENA_DOME_SLOPE);
+                for (int y = ev.cy + 1; y < roofY; y++) {
+                    boolean lit = (y - ev.cy) % 10 == 5;
+                    w.getBlockAt(ev.cx + px, y, ev.cz + pz).setType(lit ? t.light() : t.pillar(), false);
+                }
             }
         }
 
-        // Three-tier pedestal
-        for (int dx = -3; dx <= 3; dx++) {              // tier 1: 7x7
-            for (int dz = -3; dz <= 3; dz++) {
-                protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 1, ev.cz + dz), t.wall());
+        // Four-tier pedestal (15x15, 11x11, 7x7, 3x3)
+        int[] radii = {7, 5, 3, 1};
+        Material[] tierMats = {t.wall(), t.floorAlt(), t.wall(), t.floorAlt()};
+        for (int tier = 0; tier < radii.length; tier++) {
+            for (int dx = -radii[tier]; dx <= radii[tier]; dx++) {
+                for (int dz = -radii[tier]; dz <= radii[tier]; dz++) {
+                    protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 1 + tier, ev.cz + dz), tierMats[tier]);
+                }
             }
         }
-        for (int dx = -2; dx <= 2; dx++) {              // tier 2: 5x5
-            for (int dz = -2; dz <= 2; dz++) {
-                protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 2, ev.cz + dz), t.floorAlt());
-            }
-        }
-        for (int dx = -1; dx <= 1; dx++) {              // tier 3: 3x3
-            for (int dz = -1; dz <= 1; dz++) {
-                protectSet(ev, w.getBlockAt(ev.cx + dx, ev.cy + 3, ev.cz + dz), t.wall());
-            }
-        }
-        // Four lit corner posts
-        int[][] posts = {{3, 3}, {3, -3}, {-3, 3}, {-3, -3}};
+        // Four tall lit corner posts
+        int[][] posts = {{7, 7}, {7, -7}, {-7, 7}, {-7, -7}};
         for (int[] c : posts) {
-            for (int y = ev.cy + 2; y <= ev.cy + 4; y++) {
+            for (int y = ev.cy + 2; y <= ev.cy + 6; y++) {
                 protectSet(ev, w.getBlockAt(ev.cx + c[0], y, ev.cz + c[1]), t.pillar());
             }
-            protectSet(ev, w.getBlockAt(ev.cx + c[0], ev.cy + 5, ev.cz + c[1]), t.light());
+            protectSet(ev, w.getBlockAt(ev.cx + c[0], ev.cy + 7, ev.cz + c[1]), t.light());
         }
         // The locked block on top
-        Block top = w.getBlockAt(ev.cx, ev.cy + 4, ev.cz);
+        Block top = w.getBlockAt(ev.cx, ev.cy + 5, ev.cz);
         protectSet(ev, top, Material.BEDROCK);
         ev.pedestalTop = top;
 
         // The weapon floating above the pedestal, shown larger
-        Location displayLoc = new Location(w, ev.cx + 0.5, ev.cy + 5.8, ev.cz + 0.5);
+        Location displayLoc = new Location(w, ev.cx + 0.5, ev.cy + 7.0, ev.cz + 0.5);
         ev.display = w.spawn(displayLoc, ItemDisplay.class, d -> {
             d.setItemStack(ev.reward);
             d.setBillboard(Display.Billboard.VERTICAL);
             d.setGlowing(true);
             d.setTransformation(new org.bukkit.util.Transformation(
                     new org.joml.Vector3f(), new org.joml.Quaternionf(),
-                    new org.joml.Vector3f(2f, 2f, 2f), new org.joml.Quaternionf()));
+                    new org.joml.Vector3f(3f, 3f, 3f), new org.joml.Quaternionf()));
         });
 
         // Step the starter off the pedestal and begin
         Player starter = getServer().getPlayer(ev.starterId);
         if (starter != null) {
-            starter.teleport(new Location(w, ev.cx + 8.5, ev.cy + 1, ev.cz + 0.5, 90f, 0f));
+            starter.teleport(new Location(w, ev.cx + 11.5, ev.cy + 1, ev.cz + 0.5, 90f, 0f));
         }
         getServer().broadcast(Component.text(starter != null ? starter.getName() : "Someone", NamedTextColor.WHITE)
                 .append(Component.text(" has awakened the trial of ", t.color()))
@@ -1231,7 +1695,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         Location top = ev.pedestalTop.getLocation().add(0.5, 1.5, 0.5);
         if (ev.unlocked) {
             ev.world.spawnParticle(Particle.TOTEM_OF_UNDYING, top, 6, 0.4, 0.5, 0.4, 0.02);
-            for (int i = 0; i < 12; i++) {
+            for (int i = 0; i < 40; i++) {
                 ev.world.spawnParticle(Particle.END_ROD, top.clone().add(0, i, 0), 1, 0.05, 0, 0.05, 0);
             }
             return;
@@ -1296,7 +1760,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     ? ev.theme.mobs()[rnd.nextInt(ev.theme.mobs().length)]
                     : EntityType.RAVAGER;
             double angle = rnd.nextDouble() * 2 * Math.PI;
-            double dist = ARENA_RADIUS - 4 + rnd.nextDouble() * 1.5;
+            double dist = WAVE_SPAWN_MIN + rnd.nextDouble() * WAVE_SPAWN_RANGE;
             Location spawn = new Location(ev.world,
                     ev.cx + 0.5 + Math.cos(angle) * dist, ev.cy + 1, ev.cz + 0.5 + Math.sin(angle) * dist);
             Entity e = ev.world.spawnEntity(spawn, type);
@@ -1364,7 +1828,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void notifyNearby(ArenaEvent ev, Component title, Component subtitle) {
         Location c = new Location(ev.world, ev.cx, ev.cy, ev.cz);
         for (Player p : ev.world.getPlayers()) {
-            if (p.getLocation().distanceSquared(c) <= 60 * 60) {
+            if (p.getLocation().distanceSquared(c) <= 90 * 90) {
                 p.showTitle(Title.title(title, subtitle));
             }
         }
@@ -1425,6 +1889,27 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (ev.display != null && ev.display.isValid()) ev.display.remove();
     }
 
+    // Moves anyone inside the arena out to the untouched ground beyond its edge before it is removed
+    private void evacuatePlayers(ArenaEvent ev) {
+        double limit = (ARENA_RADIUS + 1) * (ARENA_RADIUS + 1);
+        for (Player p : ev.world.getPlayers()) {
+            double dx = p.getLocation().getX() - ev.cx;
+            double dz = p.getLocation().getZ() - ev.cz;
+            if (dx * dx + dz * dz > limit) continue;
+            double len = Math.sqrt(dx * dx + dz * dz);
+            if (len < 0.001) {
+                dx = 1;
+                dz = 0;
+                len = 1;
+            }
+            double tx = ev.cx + dx / len * (ARENA_RADIUS + 4);
+            double tz = ev.cz + dz / len * (ARENA_RADIUS + 4);
+            int y = ev.world.getHighestBlockYAt((int) Math.floor(tx), (int) Math.floor(tz));
+            p.teleport(new Location(ev.world, tx, y + 1, tz, p.getLocation().getYaw(), p.getLocation().getPitch()));
+            p.sendMessage(Component.text("The arena collapsed and you were moved outside.", NamedTextColor.GRAY));
+        }
+    }
+
     // Puts the world back the way it was, a slice at a time so the server doesn't lag
     private void restoreArena(ArenaEvent ev) {
         if (ev.restored) return;
@@ -1433,9 +1918,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (ev.task != null) ev.task.cancel();
         if (ev.buildTask != null) ev.buildTask.cancel();
         removeEventEntities(ev);
+        evacuatePlayers(ev);
 
-        List<BlockState> states = new ArrayList<>(ev.saved);
-        ev.saved.clear();
+        List<int[]> columns = new ArrayList<>(ev.savedColumns);
+        List<BlockData[]> data = new ArrayList<>(ev.savedData);
+        List<BlockState> states = new ArrayList<>(ev.savedStates);
+        ev.savedColumns.clear();
+        ev.savedData.clear();
+        ev.savedStates.clear();
         ev.protectedBlocks.clear();
 
         new BukkitRunnable() {
@@ -1443,16 +1933,25 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
             @Override
             public void run() {
-                int end = Math.min(index + RESTORE_STATES_PER_TICK, states.size());
+                int end = Math.min(index + RESTORE_COLUMNS_PER_TICK, columns.size());
                 for (; index < end; index++) {
-                    states.get(index).update(true, false);
+                    restoreColumn(ev, columns.get(index), data.get(index));
                 }
-                if (index >= states.size()) {
+                if (index >= columns.size()) {
                     cancel();
+                    for (BlockState st : states) {
+                        st.update(true, false);
+                    }
                     finishRestore(ev);
                 }
             }
         }.runTaskTimer(this, 1L, 1L);
+    }
+
+    private void restoreColumn(ArenaEvent ev, int[] col, BlockData[] data) {
+        for (int i = 0; i < data.length; i++) {
+            ev.world.getBlockAt(ev.cx + col[0], ev.cy - 3 + i, ev.cz + col[1]).setBlockData(data[i], false);
+        }
     }
 
     // Same thing, all at once (used when the server is shutting down)
@@ -1463,10 +1962,16 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (ev.task != null) ev.task.cancel();
         if (ev.buildTask != null) ev.buildTask.cancel();
         removeEventEntities(ev);
-        for (BlockState st : ev.saved) {
+        evacuatePlayers(ev);
+        for (int i = 0; i < ev.savedColumns.size(); i++) {
+            restoreColumn(ev, ev.savedColumns.get(i), ev.savedData.get(i));
+        }
+        for (BlockState st : ev.savedStates) {
             st.update(true, false);
         }
-        ev.saved.clear();
+        ev.savedColumns.clear();
+        ev.savedData.clear();
+        ev.savedStates.clear();
         ev.protectedBlocks.clear();
         finishRestore(ev);
     }
