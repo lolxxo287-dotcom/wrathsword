@@ -104,7 +104,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final long GLUTTONY_DISARM_COOLDOWN_MS = 30000;     // 30 seconds (shift + right click)
 
     // ---- Temperance scythe ----
-    private static final double TEMPERANCE_BASE_MULTIPLIER = 7.0;     // makes the hoe hit about as hard as a sword
+    private static final double TEMPERANCE_BASE_MULTIPLIER = 9.0;     // base hit damage: 9 HP (4.5 hearts) at full charge
     private static final double TEMPERANCE_CRIT_CHANCE = 0.5;         // 50% chance on hit
     private static final double TEMPERANCE_CRIT_MULTIPLIER = 3.0;     // 3x damage
     private static final double WAVE_DAMAGE = 16.0;                   // 16 HP = 8 hearts
