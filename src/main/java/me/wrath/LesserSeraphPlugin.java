@@ -21,18 +21,23 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Vex;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.util.Vector;
 
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Plugin entry point that adds the lesser Seraph encounter while retaining
@@ -44,9 +49,14 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
     private static final int GUST_INTERVAL_TICKS = 240;
     private static final double JUDGMENT_RADIUS = 2.5;
     private static final double GUST_RADIUS = 7.0;
+    private static final double TEMPERANCE_BASE_MULTIPLIER = 7.0;
+    private static final double TEMPERANCE_CRIT_CHANCE = 0.05;
+    private static final double TEMPERANCE_CRIT_MULTIPLIER = 3.0;
 
     private final Map<UUID, LesserSeraphState> lesserSeraphs = new HashMap<>();
+    private final Map<EntityDamageByEntityEvent, Double> temperanceBaseDamage = new IdentityHashMap<>();
     private NamespacedKey lesserSeraphKey;
+    private NamespacedKey temperanceKey;
 
     private static final class LesserSeraphState {
         private final UUID ownerId;
@@ -66,6 +76,7 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
     public void onEnable() {
         super.onEnable();
         lesserSeraphKey = new NamespacedKey(this, "lesser_seraph");
+        temperanceKey = new NamespacedKey(this, "temperance_scythe");
         PluginCommand command = getCommand("lesserseraph");
         if (command != null) command.setExecutor(this);
         getServer().getPluginManager().registerEvents(this, this);
@@ -79,6 +90,7 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
             if (state.entity.isValid()) state.entity.remove();
         }
         lesserSeraphs.clear();
+        temperanceBaseDamage.clear();
         super.onDisable();
     }
 
@@ -111,6 +123,44 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
         spawnLesserSeraph(target);
         sender.sendMessage(Component.text("Summoned a Lesser Seraph for " + target.getName() + ".", NamedTextColor.GOLD));
         return true;
+    }
+
+    // Capture vanilla damage before WrathPlugin's original Temperance listener
+    // applies its old multiplier and crit chance.
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void captureTemperanceBaseDamage(EntityDamageByEntityEvent event) {
+        if (event.isCancelled() || !(event.getDamager() instanceof Player player)
+                || !(event.getEntity() instanceof LivingEntity) || !isTemperance(player.getInventory().getItemInMainHand())) {
+            return;
+        }
+        temperanceBaseDamage.put(event, event.getDamage());
+    }
+
+    // Replace the old Temperance result with 7x base damage and a 5% chance
+    // to triple that result. If the original listener did not alter damage
+    // (for example during an internal ability hit), leave the event unchanged.
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void applyTemperanceBalance(EntityDamageByEntityEvent event) {
+        Double baseDamage = temperanceBaseDamage.remove(event);
+        if (baseDamage == null || event.isCancelled() || !(event.getDamager() instanceof Player player)
+                || !isTemperance(player.getInventory().getItemInMainHand())) {
+            return;
+        }
+        if (Double.compare(event.getDamage(), baseDamage) == 0) return;
+
+        double damage = baseDamage * TEMPERANCE_BASE_MULTIPLIER;
+        if (ThreadLocalRandom.current().nextDouble() < TEMPERANCE_CRIT_CHANCE) {
+            damage *= TEMPERANCE_CRIT_MULTIPLIER;
+            Location loc = event.getEntity().getLocation().add(0, 1, 0);
+            event.getEntity().getWorld().spawnParticle(Particle.CRIT, loc, 30, 0.4, 0.6, 0.4, 0.3);
+            event.getEntity().getWorld().playSound(loc, Sound.ENTITY_PLAYER_ATTACK_CRIT, 1.0f, 0.8f);
+        }
+        event.setDamage(damage);
+    }
+
+    private boolean isTemperance(ItemStack item) {
+        return item != null && item.getType() == Material.NETHERITE_HOE && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(temperanceKey, PersistentDataType.BYTE);
     }
 
     private void spawnLesserSeraph(Player owner) {
