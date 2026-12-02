@@ -43,6 +43,10 @@ import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
+import org.bukkit.boss.BossBar;
+import org.bukkit.entity.Enemy;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Fireball;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -131,6 +135,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int HORN_STRENGTH_AMP = 2;             // Strength 3 while horned
     private static final long POWER_COOLDOWN_MS = 60000;        // 60 seconds between uses of each power
     private static final long FIREBALL_COOLDOWN_MS = 500;       // shift + left-click while horned
+
+    // ---- Souls ----
+    private static final int SOUL_MAX_LEVEL = 5;
+    private static final int SOUL_BASE_COST = 25;               // level 1 costs 25 souls, then 50, 100, 200, 400
+
+    // ---- The Demon (boss) ----
+    private static final double DEMON_HEALTH = 400.0;           // 200 hearts
+    private static final int DEMON_SOULS = 150;                 // every player near the kill gets this many souls
+    private static final int DEMON_MINIONS = 6;                 // servants it calls at half health
 
     // ---- Trials (/trial) ----
     private static final int TRIAL_HALF = 15;                   // chamber is 31x31
@@ -288,6 +301,12 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private final List<TrialSite> trials = new ArrayList<>();
     private boolean trialBuilding = false;
     private NamespacedKey trialKey;
+
+    private final Map<UUID, Integer> souls = new HashMap<>();
+    private final Map<UUID, Integer> enhanceLevels = new HashMap<>();
+    private boolean soulsDirty = false;
+    private NamespacedKey demonKey;
+    private final List<BossBar> demonBars = new ArrayList<>();
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -339,6 +358,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         dogsKey = new NamespacedKey(this, "dogs_rod");
         loadGames();
         trialKey = new NamespacedKey(this, "trial_display");
+        demonKey = new NamespacedKey(this, "demon");
+        loadSouls();
+        getServer().getScheduler().runTaskTimer(this, () -> {
+            if (soulsDirty) saveSouls();
+        }, 600L, 600L);
         loadTrials();
         getServer().getScheduler().runTaskTimer(this, this::tickTrials, 20L, 20L);
         getServer().getScheduler().runTaskTimer(this, this::tickPowers, 5L, 5L);
@@ -363,6 +387,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         new ArrayList<>(wingTasks.keySet()).forEach(this::endWings);
         new ArrayList<>(hornTasks.keySet()).forEach(this::endHorns);
         trials.forEach(this::removeTrialMobs);
+        saveSouls();
+        demonBars.forEach(BossBar::removeAll);
+        demonBars.clear();
     }
 
     private ItemStack createWrath() {
@@ -636,6 +663,25 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("souls")) {
+            handleSouls(sender, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("demon")) {
+            if (!(sender instanceof Player p)) {
+                sender.sendMessage("Only players can summon the Demon.");
+                return true;
+            }
+            Vector ahead = p.getLocation().getDirection().setY(0);
+            if (ahead.lengthSquared() < 0.001) ahead = new Vector(0, 0, 1);
+            Location spot = p.getLocation().add(ahead.normalize().multiply(8));
+            if (!spot.getBlock().isPassable() || !spot.clone().add(0, 1, 0).getBlock().isPassable()) {
+                spot = p.getLocation();
+            }
+            spawnDemon(spot, null);
+            p.sendMessage(Component.text("You summoned the Demon.", NamedTextColor.DARK_RED));
+            return true;
+        }
         if (cmd.getName().equalsIgnoreCase("trial")) {
             handleTrial(sender, args);
             return true;
@@ -1193,21 +1239,37 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void tickPowers() {
         for (Player p : getServer().getOnlinePlayers()) {
             UUID id = p.getUniqueId();
-            String power = gamesActive ? powers.get(id) : null;
-            if (power == null) {
+            if (!gamesActive) {
                 if (powerActive.remove(id)) clearPowerEffects(p);
                 continue;
             }
             powerActive.add(id);
-            boolean sin = power.equals("SIN") || power.equals("ARCHANGEL");
-            boolean virtue = power.equals("VIRTUE") || power.equals("ARCHANGEL");
+            String power = powers.get(id);                 // null means human
+            int level = enhanceLevels.getOrDefault(id, 0); // bought with souls
+            boolean sin = "SIN".equals(power) || "ARCHANGEL".equals(power);
+            boolean virtue = "VIRTUE".equals(power) || "ARCHANGEL".equals(power);
+
             if (sin) {
-                applyCharityEffect(p, PotionEffectType.SPEED, SIN_SPEED_AMP);
-                applyCharityEffect(p, PotionEffectType.STRENGTH, SIN_STRENGTH_AMP);
+                int strength = SIN_STRENGTH_AMP + (level >= 2 ? 1 : 0) + (level >= 4 ? 1 : 0);
+                int speed = SIN_SPEED_AMP + (level >= 3 ? 1 : 0);
+                applyCharityEffect(p, PotionEffectType.SPEED, speed);
+                applyCharityEffect(p, PotionEffectType.STRENGTH, strength);
+                if (level >= 3) applyCharityEffect(p, PotionEffectType.FIRE_RESISTANCE, 0);
+                if (level >= 5) applyCharityEffect(p, PotionEffectType.RESISTANCE, 0);
             }
             if (virtue) {
-                applyCharityEffect(p, PotionEffectType.REGENERATION, VIRTUE_REGEN_AMP);
-                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, VIRTUE_HEALTH_BOOST_AMP);
+                int regen = VIRTUE_REGEN_AMP + (level >= 3 ? 1 : 0) + (level >= 5 ? 1 : 0);
+                int boost = VIRTUE_HEALTH_BOOST_AMP + (level >= 2 ? 1 : 0) + (level >= 4 ? 1 : 0);
+                applyCharityEffect(p, PotionEffectType.REGENERATION, regen);
+                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, boost);
+                if (level >= 3) applyCharityEffect(p, PotionEffectType.RESISTANCE, 0);
+            }
+            if (power == null && level > 0) {
+                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, level >= 5 ? 1 : 0);
+                if (level >= 2) applyCharityEffect(p, PotionEffectType.SPEED, 0);
+                if (level >= 3) applyCharityEffect(p, PotionEffectType.RESISTANCE, 0);
+                if (level >= 4) applyCharityEffect(p, PotionEffectType.STRENGTH, 0);
+                if (level >= 5) applyCharityEffect(p, PotionEffectType.REGENERATION, 0);
             }
         }
     }
@@ -1215,7 +1277,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     // Only removes the permanent (infinite) effects the powers gave
     private void clearPowerEffects(Player p) {
         PotionEffectType[] types = {PotionEffectType.SPEED, PotionEffectType.STRENGTH,
-                PotionEffectType.REGENERATION, PotionEffectType.HEALTH_BOOST};
+                PotionEffectType.REGENERATION, PotionEffectType.HEALTH_BOOST,
+                PotionEffectType.FIRE_RESISTANCE, PotionEffectType.RESISTANCE};
         for (PotionEffectType type : types) {
             PotionEffect current = p.getPotionEffect(type);
             if (current != null && current.getDuration() == PotionEffect.INFINITE_DURATION) {
@@ -1250,12 +1313,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         long now = System.currentTimeMillis();
         Long last = wingCooldowns.get(id);
-        if (last != null && now - last < POWER_COOLDOWN_MS) {
-            sendCooldown(p, "Wings", POWER_COOLDOWN_MS - (now - last));
+        if (last != null && now - last < powerCooldown(p)) {
+            sendCooldown(p, "Wings", powerCooldown(p) - (now - last));
             return;
         }
         wingCooldowns.put(id, now);
 
+        int duration = powerDuration(p);
         wingHadFlight.put(id, p.getAllowFlight());
         p.setAllowFlight(true);
         p.setFlying(true);
@@ -1267,7 +1331,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
             @Override
             public void run() {
-                if (!p.isOnline() || p.isDead() || ticks >= POWER_DURATION_TICKS) {
+                if (!p.isOnline() || p.isDead() || ticks >= duration) {
                     endWings(id);
                     return;
                 }
@@ -1298,13 +1362,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (hornTasks.containsKey(id)) return; // already horned
         long now = System.currentTimeMillis();
         Long last = hornCooldowns.get(id);
-        if (last != null && now - last < POWER_COOLDOWN_MS) {
-            sendCooldown(p, "Horns", POWER_COOLDOWN_MS - (now - last));
+        if (last != null && now - last < powerCooldown(p)) {
+            sendCooldown(p, "Horns", powerCooldown(p) - (now - last));
             return;
         }
         hornCooldowns.put(id, now);
+        int duration = powerDuration(p);
 
-        p.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, POWER_DURATION_TICKS, HORN_STRENGTH_AMP, false, true));
+        p.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, duration, HORN_STRENGTH_AMP + (enhanceLevel(p) >= 5 ? 1 : 0), false, true));
         p.getWorld().playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.6f);
         p.sendActionBar(Component.text("Horns grown. Shift + left-click shoots fireballs.", NamedTextColor.DARK_RED));
 
@@ -1313,7 +1378,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
             @Override
             public void run() {
-                if (!p.isOnline() || p.isDead() || ticks >= POWER_DURATION_TICKS) {
+                if (!p.isOnline() || p.isDead() || ticks >= duration) {
                     endHorns(id);
                     return;
                 }
@@ -1347,7 +1412,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         Vector dir = p.getEyeLocation().getDirection().normalize();
         Fireball fb = p.launchProjectile(Fireball.class, dir.clone().multiply(1.5));
         fb.setDirection(dir);
-        fb.setYield(1.5f);
+        fb.setYield(1.5f + 0.3f * enhanceLevel(p));
         fb.setIsIncendiary(false);
         p.getWorld().playSound(p.getLocation(), Sound.ENTITY_BLAZE_SHOOT, 1.0f, 0.8f);
     }
@@ -1400,6 +1465,406 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 if (i == 6) p.getWorld().spawnParticle(Particle.FLAME, pt, 1, 0.02, 0.02, 0.02, 0.0);
             }
         }
+    }
+
+    // ---------------- Souls ----------------
+
+    private static final String[] SIN_BONUS = {"Fireballs hit harder", "Strength +1",
+            "Speed +1 and Fire Resistance", "Strength +1", "Resistance and a stronger horn blast"};
+    private static final String[] VIRTUE_BONUS = {"", "Health Boost +1",
+            "Regeneration +1 and Resistance", "Health Boost +1", "Regeneration +1"};
+    private static final String[] HUMAN_BONUS = {"Health Boost", "Speed", "Resistance", "Strength",
+            "Regeneration and extra Health Boost"};
+
+    private void loadSouls() {
+        loadIntMap("souls", souls);
+        loadIntMap("enhance", enhanceLevels);
+    }
+
+    private void loadIntMap(String path, Map<UUID, Integer> target) {
+        ConfigurationSection sec = getConfig().getConfigurationSection(path);
+        if (sec == null) return;
+        for (String key : sec.getKeys(false)) {
+            try {
+                target.put(UUID.fromString(key), sec.getInt(key));
+            } catch (IllegalArgumentException ignored) {
+                // skip a bad entry
+            }
+        }
+    }
+
+    private void saveSouls() {
+        getConfig().set("souls", null);
+        for (Map.Entry<UUID, Integer> e : souls.entrySet()) {
+            getConfig().set("souls." + e.getKey(), e.getValue());
+        }
+        getConfig().set("enhance", null);
+        for (Map.Entry<UUID, Integer> e : enhanceLevels.entrySet()) {
+            getConfig().set("enhance." + e.getKey(), e.getValue());
+        }
+        saveConfig();
+        soulsDirty = false;
+    }
+
+    private String raceKey(UUID id) {
+        return powers.getOrDefault(id, "HUMAN");
+    }
+
+    private String raceName(String key) {
+        return switch (key) {
+            case "SIN" -> "Sin";
+            case "VIRTUE" -> "Virtue";
+            case "ARCHANGEL" -> "Archangel";
+            default -> "Human";
+        };
+    }
+
+    private int enhanceLevel(Player p) {
+        return enhanceLevels.getOrDefault(p.getUniqueId(), 0);
+    }
+
+    // Each enhancement level makes wings and horns last 2 seconds longer and recharge 8 seconds faster
+    private int powerDuration(Player p) {
+        return POWER_DURATION_TICKS + 40 * enhanceLevel(p);
+    }
+
+    private long powerCooldown(Player p) {
+        return Math.max(15000L, POWER_COOLDOWN_MS - 8000L * enhanceLevel(p));
+    }
+
+    private String enhanceBonus(String race, int level) {
+        int i = level - 1;
+        if (race.equals("HUMAN")) return HUMAN_BONUS[i];
+        List<String> parts = new ArrayList<>();
+        if (race.equals("SIN") || race.equals("ARCHANGEL")) parts.add(SIN_BONUS[i]);
+        if ((race.equals("VIRTUE") || race.equals("ARCHANGEL")) && !VIRTUE_BONUS[i].isEmpty()) parts.add(VIRTUE_BONUS[i]);
+        String specific = String.join(" and ", parts);
+        String shared = "Your power lasts 2s longer and recharges 8s faster";
+        return specific.isEmpty() ? shared : specific + ". " + shared;
+    }
+
+    private int soulValue(EntityType type) {
+        return switch (type) {
+            case ENDER_DRAGON, WITHER -> 100;
+            case WARDEN -> 80;
+            case RAVAGER, ELDER_GUARDIAN -> 10;
+            case EVOKER, BREEZE, PIGLIN_BRUTE -> 5;
+            case WITHER_SKELETON, ENDERMAN, BLAZE, VINDICATOR, PILLAGER, GHAST, SHULKER, GUARDIAN, WITCH -> 3;
+            default -> 1;
+        };
+    }
+
+    private void addSouls(Player p, int amount, Location from) {
+        if (amount <= 0) return;
+        int total = souls.merge(p.getUniqueId(), amount, Integer::sum);
+        soulsDirty = true;
+
+        // A trail of souls flows from the kill into the killer
+        Location start = from.clone().add(0, 1, 0);
+        Location end = p.getLocation().add(0, 1, 0);
+        if (start.getWorld() != null && start.getWorld().equals(end.getWorld())) {
+            Vector step = end.toVector().subtract(start.toVector());
+            for (int i = 0; i <= 10; i++) {
+                Location pt = start.clone().add(step.clone().multiply(i / 10.0));
+                start.getWorld().spawnParticle(Particle.SOUL, pt, 1, 0.05, 0.05, 0.05, 0.01);
+            }
+        }
+        p.playSound(p.getLocation(), Sound.PARTICLE_SOUL_ESCAPE, 0.8f, 1.2f);
+        p.sendActionBar(Component.text("+" + amount + " soul" + (amount == 1 ? "" : "s")
+                + "  (" + total + " total)", NamedTextColor.AQUA));
+    }
+
+    // Kill a hostile mob and take its soul
+    @EventHandler
+    public void onSoulHarvest(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        Player killer = dead.getKiller();
+        if (killer == null || dead instanceof Player || !(dead instanceof Enemy)) return;
+        if (dead.getPersistentDataContainer().has(minionKey, PersistentDataType.STRING)) return; // your own summons
+        if ("boss".equals(dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING))) return; // handled below
+        addSouls(killer, soulValue(dead.getType()), dead.getLocation());
+    }
+
+    private void handleSouls(CommandSender sender, String[] args) {
+        String sub = args.length == 0 ? "info" : args[0].toLowerCase();
+        switch (sub) {
+            case "info" -> {
+                if (sender instanceof Player p) showSouls(p);
+                else sender.sendMessage("Only players have souls.");
+            }
+            case "enhance" -> {
+                if (sender instanceof Player p) enhanceRace(p);
+                else sender.sendMessage("Only players can enhance.");
+            }
+            case "give", "reset" -> adminSouls(sender, sub, args);
+            default -> sender.sendMessage(Component.text("Usage: /souls [info|enhance]", NamedTextColor.RED));
+        }
+    }
+
+    private void showSouls(Player p) {
+        UUID id = p.getUniqueId();
+        String race = raceKey(id);
+        int level = enhanceLevels.getOrDefault(id, 0);
+        p.sendMessage(Component.text("Souls: ", NamedTextColor.AQUA)
+                .append(Component.text(String.valueOf(souls.getOrDefault(id, 0)), NamedTextColor.WHITE)));
+        p.sendMessage(Component.text("Race: " + raceName(race) + "   Enhancement: " + level + " / " + SOUL_MAX_LEVEL,
+                NamedTextColor.GRAY));
+        if (level >= SOUL_MAX_LEVEL) {
+            p.sendMessage(Component.text("Fully enhanced.", NamedTextColor.GOLD));
+        } else {
+            int cost = SOUL_BASE_COST * (1 << level);
+            p.sendMessage(Component.text("Next level costs " + cost + " souls: " + enhanceBonus(race, level + 1)
+                    + ". Use /souls enhance.", NamedTextColor.GRAY));
+        }
+    }
+
+    private void enhanceRace(Player p) {
+        UUID id = p.getUniqueId();
+        String race = raceKey(id);
+        int level = enhanceLevels.getOrDefault(id, 0);
+        if (level >= SOUL_MAX_LEVEL) {
+            p.sendMessage(Component.text("You are already fully enhanced.", NamedTextColor.GOLD));
+            return;
+        }
+        int cost = SOUL_BASE_COST * (1 << level);
+        int have = souls.getOrDefault(id, 0);
+        if (have < cost) {
+            p.sendMessage(Component.text("You need " + cost + " souls (you have " + have + "). Kill hostile mobs to collect more.",
+                    NamedTextColor.RED));
+            return;
+        }
+        souls.put(id, have - cost);
+        enhanceLevels.put(id, level + 1);
+        soulsDirty = true;
+        p.sendMessage(Component.text("Your " + raceName(race) + " race is now level " + (level + 1) + ": "
+                + enhanceBonus(race, level + 1) + ".", NamedTextColor.GREEN));
+        if (!gamesActive) {
+            p.sendMessage(Component.text("Enhancements take effect while the Games are running.", NamedTextColor.GRAY));
+        }
+        p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, p.getLocation().add(0, 1, 0), 40, 0.5, 0.9, 0.5, 0.05);
+        p.playSound(p.getLocation(), Sound.BLOCK_BEACON_POWER_SELECT, 1.0f, 1.3f);
+    }
+
+    private void adminSouls(CommandSender sender, String sub, String[] args) {
+        if (!sender.hasPermission("souls.admin")) {
+            sender.sendMessage(Component.text("You can't use that.", NamedTextColor.RED));
+            return;
+        }
+        if (args.length < 2) {
+            sender.sendMessage(Component.text("Usage: /souls " + sub + " <player>" + (sub.equals("give") ? " <amount>" : ""),
+                    NamedTextColor.RED));
+            return;
+        }
+        Player target = getServer().getPlayerExact(args[1]);
+        if (target == null) {
+            sender.sendMessage(Component.text("Player not found: " + args[1], NamedTextColor.RED));
+            return;
+        }
+        UUID id = target.getUniqueId();
+        if (sub.equals("give")) {
+            int amount;
+            try {
+                amount = args.length >= 3 ? Integer.parseInt(args[2]) : 0;
+            } catch (NumberFormatException e) {
+                amount = 0;
+            }
+            if (amount <= 0) {
+                sender.sendMessage(Component.text("Give a positive number of souls.", NamedTextColor.RED));
+                return;
+            }
+            addSouls(target, amount, target.getLocation());
+            sender.sendMessage(Component.text("Gave " + amount + " souls to " + target.getName() + ".", NamedTextColor.GREEN));
+        } else {
+            souls.remove(id);
+            enhanceLevels.remove(id);
+            soulsDirty = true;
+            clearPowerEffects(target);
+            sender.sendMessage(Component.text("Reset " + target.getName() + "'s souls and enhancements.", NamedTextColor.GREEN));
+        }
+    }
+
+    // ---------------- The Demon ----------------
+
+    private Player nearestPlayerTo(Location from, double range) {
+        Player best = null;
+        double bestDist = range * range;
+        for (Player p : from.getWorld().getPlayers()) {
+            if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR || p.getGameMode() == GameMode.CREATIVE) continue;
+            double d = p.getLocation().distanceSquared(from);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    // Spawns the Demon. If it belongs to an event, its servants count toward the final wave too.
+    private Entity spawnDemon(Location loc, ArenaEvent ev) {
+        World w = loc.getWorld();
+        Entity e = w.spawnEntity(loc, EntityType.WITHER_SKELETON);
+        if (!(e instanceof LivingEntity demon)) {
+            e.remove();
+            return null;
+        }
+        demon.customName(Component.text("The Demon", NamedTextColor.DARK_RED).decoration(TextDecoration.BOLD, true));
+        demon.setCustomNameVisible(true);
+        demon.setRemoveWhenFarAway(false);
+        demon.setMaxHealth(DEMON_HEALTH);
+        demon.setHealth(DEMON_HEALTH);
+        demon.setGlowing(true);
+        demon.getPersistentDataContainer().set(demonKey, PersistentDataType.STRING, "boss");
+
+        EntityEquipment eq = demon.getEquipment();
+        if (eq != null) {
+            eq.setHelmet(new ItemStack(Material.NETHERITE_HELMET));
+            eq.setChestplate(new ItemStack(Material.NETHERITE_CHESTPLATE));
+            eq.setLeggings(new ItemStack(Material.NETHERITE_LEGGINGS));
+            eq.setBoots(new ItemStack(Material.NETHERITE_BOOTS));
+            eq.setItemInMainHand(new ItemStack(Material.NETHERITE_AXE));
+            eq.setHelmetDropChance(0f);
+            eq.setChestplateDropChance(0f);
+            eq.setLeggingsDropChance(0f);
+            eq.setBootsDropChance(0f);
+            eq.setItemInMainHandDropChance(0f);
+        }
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION, 2, false, false));
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 0, false, false));
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0, false, false));
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, PotionEffect.INFINITE_DURATION, 1, false, false));
+
+        w.strikeLightningEffect(loc);
+        w.playSound(loc, Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.6f);
+        Title title = Title.title(Component.text("THE DEMON AWAKENS", NamedTextColor.DARK_RED)
+                .decoration(TextDecoration.BOLD, true), Component.text("Slay it to claim its souls", NamedTextColor.GRAY));
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 100 * 100) p.showTitle(title);
+        }
+
+        BossBar bar = getServer().createBossBar("The Demon", BarColor.RED, BarStyle.SEGMENTED_10);
+        demonBars.add(bar);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+            boolean phaseTwo = false;
+
+            @Override
+            public void run() {
+                if (!demon.isValid() || demon.isDead()) {
+                    bar.removeAll();
+                    demonBars.remove(bar);
+                    cancel();
+                    return;
+                }
+                ticks += 10;
+                Location dl = demon.getLocation();
+                double max = demon.getMaxHealth();
+                bar.setProgress(Math.max(0.0, Math.min(1.0, demon.getHealth() / max)));
+                for (Player p : demon.getWorld().getPlayers()) {
+                    if (p.getLocation().distanceSquared(dl) <= 80 * 80) bar.addPlayer(p);
+                    else bar.removePlayer(p);
+                }
+                demon.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, dl.clone().add(0, 1, 0), 8, 0.5, 0.9, 0.5, 0.02);
+
+                Player target = nearestPlayerTo(dl, 60);
+                if (demon instanceof Mob m && target != null && m.getTarget() == null) m.setTarget(target);
+
+                // Phase two at half health: it enrages and calls its servants
+                if (!phaseTwo && demon.getHealth() <= max / 2) {
+                    phaseTwo = true;
+                    demon.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 1, false, false));
+                    demon.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION, 3, false, false));
+                    Title rage = Title.title(Component.text("THE DEMON RAGES", NamedTextColor.DARK_RED)
+                            .decoration(TextDecoration.BOLD, true), Component.text("It calls its servants...", NamedTextColor.GRAY));
+                    for (Player p : demon.getWorld().getPlayers()) {
+                        if (p.getLocation().distanceSquared(dl) <= 80 * 80) p.showTitle(rage);
+                    }
+                    demonMinions(demon, ev);
+                }
+
+                if (target != null && ticks % (phaseTwo ? 60 : 100) == 0) demonVolley(demon, target);
+                if (ticks % 160 == 0) demonNova(demon);
+            }
+        }.runTaskTimer(this, 10L, 10L);
+
+        return demon;
+    }
+
+    private void demonMinions(LivingEntity demon, ArenaEvent ev) {
+        World w = demon.getWorld();
+        for (int i = 0; i < DEMON_MINIONS; i++) {
+            double angle = 2 * Math.PI * i / DEMON_MINIONS;
+            Location spot = demon.getLocation().add(Math.cos(angle) * 3, 0, Math.sin(angle) * 3);
+            if (!spot.getBlock().isPassable()) spot = demon.getLocation();
+            Entity e = w.spawnEntity(spot, EntityType.WITHER_SKELETON);
+            e.getPersistentDataContainer().set(demonKey, PersistentDataType.STRING, "minion");
+            if (e instanceof LivingEntity le) buffWaveMob(le, EntityType.WITHER_SKELETON, 4);
+            if (e instanceof Mob m) {
+                Player t = nearestPlayerTo(spot, 60);
+                if (t != null) m.setTarget(t);
+            }
+            if (ev != null) ev.mobs.add(e.getUniqueId());
+            w.spawnParticle(Particle.SOUL_FIRE_FLAME, spot.clone().add(0, 1, 0), 15, 0.3, 0.6, 0.3, 0.05);
+        }
+        w.playSound(demon.getLocation(), Sound.ENTITY_EVOKER_PREPARE_SUMMON, 1.5f, 0.6f);
+    }
+
+    private void demonVolley(LivingEntity demon, Player target) {
+        Location from = demon.getEyeLocation();
+        Vector base = target.getEyeLocation().toVector().subtract(from.toVector()).normalize();
+        for (int i = -1; i <= 1; i++) {
+            Vector dir = base.clone().rotateAroundY(i * 0.25);
+            Fireball fb = demon.launchProjectile(Fireball.class, dir.clone().multiply(1.2));
+            fb.setDirection(dir);
+            fb.setYield(1.5f);
+            fb.setIsIncendiary(false);
+        }
+        demon.getWorld().playSound(from, Sound.ENTITY_BLAZE_SHOOT, 1.5f, 0.6f);
+    }
+
+    // A ring of fire that burns and throws back anyone close
+    private void demonNova(LivingEntity demon) {
+        Location c = demon.getLocation();
+        World w = c.getWorld();
+        for (double r = 2; r <= 8; r += 2) {
+            for (int i = 0; i < 40; i++) {
+                double a = 2 * Math.PI * i / 40;
+                w.spawnParticle(Particle.FLAME, c.clone().add(Math.cos(a) * r, 0.3, Math.sin(a) * r), 1, 0, 0, 0, 0);
+            }
+        }
+        w.playSound(c, Sound.ENTITY_GENERIC_EXPLODE, 1.5f, 0.7f);
+        for (Player p : w.getPlayers()) {
+            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+            if (p.getLocation().distanceSquared(c) > 64) continue;
+            p.damage(10.0, demon);
+            p.setFireTicks(100);
+            Vector away = p.getLocation().toVector().subtract(c.toVector()).setY(0);
+            if (away.lengthSquared() > 0.01) p.setVelocity(away.normalize().multiply(1.2).setY(0.5));
+        }
+    }
+
+    @EventHandler
+    public void onDemonDeath(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        String tag = dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING);
+        if (tag == null) return;
+        event.getDrops().clear();
+        event.setDroppedExp(0);
+        if (!tag.equals("boss")) return;
+
+        Location loc = dead.getLocation();
+        World w = loc.getWorld();
+        w.strikeLightningEffect(loc);
+        w.spawnParticle(Particle.SOUL, loc.clone().add(0, 1, 0), 80, 0.8, 1.2, 0.8, 0.1);
+        w.playSound(loc, Sound.ENTITY_WITHER_DEATH, 2.0f, 0.7f);
+
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 80 * 80) addSouls(p, DEMON_SOULS, loc);
+        }
+        Player killer = dead.getKiller();
+        getServer().broadcast(Component.text("The Demon has fallen", NamedTextColor.DARK_RED)
+                .append(Component.text(killer != null ? " to " + killer.getName() : "", NamedTextColor.WHITE))
+                .append(Component.text("!", NamedTextColor.DARK_RED)));
     }
 
     // ---------------- Trials ----------------
@@ -2015,6 +2480,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             options.removeIf(o -> !o.startsWith(prefix));
             return options;
         }
+        if (cmd.getName().equalsIgnoreCase("souls")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("info", "enhance"));
+                if (sender.hasPermission("souls.admin")) options.addAll(List.of("give", "reset"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            if (args.length == 2 && sender.hasPermission("souls.admin")
+                    && (args[0].equalsIgnoreCase("give") || args[0].equalsIgnoreCase("reset"))) {
+                return null; // player names
+            }
+            return java.util.Collections.emptyList();
+        }
         if (cmd.getName().equalsIgnoreCase("trial")) {
             if (args.length == 1) {
                 List<String> options = new ArrayList<>(List.of("search"));
@@ -2427,9 +2905,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             ev.mobs.add(e.getUniqueId());
             ev.world.spawnParticle(Particle.POOF, spawn.clone().add(0, 1, 0), 6, 0.3, 0.5, 0.3, 0.02);
         }
+        if (finalWave) {
+            Entity demon = spawnDemon(new Location(ev.world, ev.cx + 15.5, ev.cy + 1, ev.cz + 0.5), ev);
+            if (demon != null) ev.mobs.add(demon.getUniqueId());
+        }
         notifyNearby(ev, Component.text("Wave " + ev.wave + " / " + EVENT_WAVES, ev.theme.color()),
-                Component.text(count + " enemies" + (finalWave ? " and " + FINAL_WAVE_RAVAGERS + " ravagers" : ""),
-                        NamedTextColor.GRAY));
+                Component.text(count + " enemies" + (finalWave
+                        ? ", " + FINAL_WAVE_RAVAGERS + " ravagers and THE DEMON" : ""), NamedTextColor.GRAY));
     }
 
     // Each wave hits harder: tougher, faster, stronger, and better armored
