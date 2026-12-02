@@ -77,6 +77,10 @@ commands:
     description: Summons a weaker Seraph for a player
     usage: /lesserseraph [player]
     permission: seraph.summon
+  heavenssorrows:
+    description: Gives a player the Heavens Sorrows book
+    usage: /heavenssorrows give <player>
+    permission: heavenssorrows.give
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -154,4 +158,7 @@ permissions:
     default: op
   seraph.summon:
     description: Allows summoning the Seraph
+    default: op
+  heavenssorrows.give:
+    description: Allows giving the Heavens Sorrows book
     default: op
