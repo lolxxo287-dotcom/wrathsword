@@ -62,6 +62,13 @@ commands:
   trial:
     description: Find trial chambers, where Sin and Virtue roles are earned
     usage: /trial <search|spawn>
+  souls:
+    description: View and spend your souls to enhance your race
+    usage: /souls [info|enhance]
+  demon:
+    description: Summons the Demon boss
+    usage: /demon
+    permission: demon.summon
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -131,3 +138,9 @@ permissions:
   trial.search:
     description: Allows finding trial chambers
     default: true
+  souls.admin:
+    description: Allows giving souls and resetting players
+    default: op
+  demon.summon:
+    description: Allows summoning the Demon
+    default: op
