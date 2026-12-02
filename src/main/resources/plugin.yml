@@ -1,6 +1,6 @@
 name: WrathSword
 version: 1.0
-main: me.wrath.WrathPlugin
+main: me.wrath.LesserSeraphPlugin
 api-version: "1.21"
 commands:
   wrath:
@@ -72,6 +72,10 @@ commands:
   seraph:
     description: Summons the Seraph for a player
     usage: /seraph [player] [gift|fight]
+    permission: seraph.summon
+  lesserseraph:
+    description: Summons a weaker Seraph for a player
+    usage: /lesserseraph [player]
     permission: seraph.summon
   gluttony:
     description: Gives you the Gluttony crossbow
