@@ -9,7 +9,6 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
-import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
@@ -32,7 +31,6 @@ import org.bukkit.scheduler.BukkitRunnable;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,7 +41,8 @@ public final class HeavensSorrowsFeature implements Listener {
     private static final int REQUIRED_SERAPH_KILLS = 3;
     private static final int TELEPORT_COST = 10_000;
     private static final int EFFECT_COST = 500;
-    private static final int EFFECT_DURATION_TICKS = 1200; // 60 seconds
+    private static final int EFFECT_DURATION_TICKS = 1200;
+
     private static final String MENU_MAIN = "main";
     private static final String MENU_TARGET = "target";
     private static final String MENU_EFFECT = "effect";
@@ -56,7 +55,6 @@ public final class HeavensSorrowsFeature implements Listener {
     private final NamespacedKey effectKey;
     private final NamespacedKey levelKey;
     private final NamespacedKey seraphKey;
-    private final Map<UUID, UUID> effectTargets = new HashMap<>();
     private final Map<UUID, Boolean> awaitingCoordinates = new HashMap<>();
     private final Map<UUID, Integer> souls;
     private final Field soulsDirtyField;
@@ -88,18 +86,18 @@ public final class HeavensSorrowsFeature implements Listener {
 
     public HeavensSorrowsFeature(WrathPlugin plugin) {
         this.plugin = plugin;
-        this.bookKey = new NamespacedKey(plugin, "heavens_sorrows_book");
-        this.actionKey = new NamespacedKey(plugin, "heavens_sorrows_action");
-        this.targetKey = new NamespacedKey(plugin, "heavens_sorrows_target");
-        this.effectKey = new NamespacedKey(plugin, "heavens_sorrows_effect");
-        this.levelKey = new NamespacedKey(plugin, "heavens_sorrows_level");
-        this.seraphKey = new NamespacedKey(plugin, "seraph");
+        bookKey = new NamespacedKey(plugin, "heavens_sorrows_book");
+        actionKey = new NamespacedKey(plugin, "heavens_sorrows_action");
+        targetKey = new NamespacedKey(plugin, "heavens_sorrows_target");
+        effectKey = new NamespacedKey(plugin, "heavens_sorrows_effect");
+        levelKey = new NamespacedKey(plugin, "heavens_sorrows_level");
+        seraphKey = new NamespacedKey(plugin, "seraph");
         try {
             Field soulsField = WrathPlugin.class.getDeclaredField("souls");
             soulsField.setAccessible(true);
             @SuppressWarnings("unchecked")
             Map<UUID, Integer> soulsMap = (Map<UUID, Integer>) soulsField.get(plugin);
-            this.souls = soulsMap;
+            souls = soulsMap;
 
             soulsDirtyField = WrathPlugin.class.getDeclaredField("soulsDirty");
             soulsDirtyField.setAccessible(true);
@@ -113,9 +111,9 @@ public final class HeavensSorrowsFeature implements Listener {
 
     @EventHandler
     public void onSeraphDeath(EntityDeathEvent event) {
-        Entity dead = event.getEntity();
+        LivingEntity dead = event.getEntity();
         String ownerTag = dead.getPersistentDataContainer().get(seraphKey, PersistentDataType.STRING);
-        if (ownerTag == null) return; // excludes Lesser Seraphs
+        if (ownerTag == null) return;
 
         Player killer = dead.getKiller();
         if (killer == null) return;
@@ -172,7 +170,7 @@ public final class HeavensSorrowsFeature implements Listener {
         inventory.setItem(11, menuItem(Material.ENDER_PEARL, "Paid teleport", NamedTextColor.AQUA,
                 "Teleport to coordinates for " + TELEPORT_COST + " souls", "teleport"));
         inventory.setItem(15, menuItem(Material.POTION, "Grant an effect", NamedTextColor.LIGHT_PURPLE,
-                "Apply an effect to an online player for " + EFFECT_COST + " souls", "effects"));
+                "Apply an effect to a player for " + EFFECT_COST + " souls", "effects"));
         player.openInventory(inventory);
     }
 
@@ -190,9 +188,11 @@ public final class HeavensSorrowsFeature implements Listener {
     public void onMenuClick(InventoryClickEvent event) {
         if (!(event.getView().getTopInventory().getHolder() instanceof MenuHolder holder)) return;
         event.setCancelled(true);
-        if (!(event.getWhoClicked() instanceof Player player) || event.getClickedInventory() != event.getView().getTopInventory()) return;
+        if (!(event.getWhoClicked() instanceof Player player)
+                || event.getClickedInventory() != event.getView().getTopInventory()) return;
         ItemStack clicked = event.getCurrentItem();
         if (clicked == null || !clicked.hasItemMeta()) return;
+
         String action = clicked.getItemMeta().getPersistentDataContainer().get(actionKey, PersistentDataType.STRING);
         if (action == null) return;
 
@@ -201,8 +201,7 @@ public final class HeavensSorrowsFeature implements Listener {
                 if (action.equals("teleport")) {
                     awaitingCoordinates.put(player.getUniqueId(), true);
                     player.closeInventory();
-                    player.sendMessage(Component.text("Enter x y z in chat (or /cancel). The " + TELEPORT_COST
-                            + " souls are only charged if the destination is valid.", NamedTextColor.AQUA));
+                    player.sendMessage(Component.text("Enter x y z in chat (or /cancel).", NamedTextColor.AQUA));
                 } else if (action.equals("effects")) {
                     openTargetMenu(player);
                 }
@@ -214,17 +213,16 @@ public final class HeavensSorrowsFeature implements Listener {
                 }
                 String targetText = clicked.getItemMeta().getPersistentDataContainer().get(targetKey, PersistentDataType.STRING);
                 if (targetText == null) return;
-                UUID targetId;
                 try {
-                    targetId = UUID.fromString(targetText);
+                    UUID targetId = UUID.fromString(targetText);
+                    if (Bukkit.getPlayer(targetId) == null) {
+                        player.sendMessage(Component.text("That player is no longer online.", NamedTextColor.RED));
+                        return;
+                    }
+                    openEffectMenu(player, targetId);
                 } catch (IllegalArgumentException ignored) {
-                    return;
+                    player.sendMessage(Component.text("Invalid player selection.", NamedTextColor.RED));
                 }
-                if (Bukkit.getPlayer(targetId) == null) {
-                    player.sendMessage(Component.text("That player is no longer online.", NamedTextColor.RED));
-                    return;
-                }
-                openEffectMenu(player, targetId);
             }
             case MENU_EFFECT -> {
                 if (action.equals("back")) {
@@ -232,8 +230,7 @@ public final class HeavensSorrowsFeature implements Listener {
                     return;
                 }
                 String effect = clicked.getItemMeta().getPersistentDataContainer().get(effectKey, PersistentDataType.STRING);
-                if (effect == null) return;
-                openLevelMenu(player, holder.targetId(), effect);
+                if (effect != null) openLevelMenu(player, holder.targetId(), effect);
             }
             case MENU_LEVEL -> {
                 if (action.equals("back")) {
@@ -241,8 +238,10 @@ public final class HeavensSorrowsFeature implements Listener {
                     return;
                 }
                 Integer level = clicked.getItemMeta().getPersistentDataContainer().get(levelKey, PersistentDataType.INTEGER);
-                if (level == null || level < 1 || level > 3) return;
-                grantEffect(player, holder.targetId(), holder.kind(), level);
+                String effect = clicked.getItemMeta().getPersistentDataContainer().get(effectKey, PersistentDataType.STRING);
+                if (level != null && level >= 1 && level <= 3) {
+                    grantEffect(player, holder.targetId(), effect, level);
+                }
             }
             default -> { }
         }
@@ -267,10 +266,7 @@ public final class HeavensSorrowsFeature implements Listener {
 
     private void openEffectMenu(Player player, UUID targetId) {
         Player target = Bukkit.getPlayer(targetId);
-        if (target == null) {
-            player.sendMessage(Component.text("That player is no longer online.", NamedTextColor.RED));
-            return;
-        }
+        if (target == null) return;
         Inventory inventory = Bukkit.createInventory(new MenuHolder(MENU_EFFECT, targetId), 27,
                 Component.text("Effect for " + target.getName(), NamedTextColor.LIGHT_PURPLE));
         int[] slots = {10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23};
@@ -291,10 +287,8 @@ public final class HeavensSorrowsFeature implements Listener {
         EffectChoice choice = effectByKey(effectKeyValue);
         if (choice == null) return;
         Player target = Bukkit.getPlayer(targetId);
-        if (target == null) {
-            player.sendMessage(Component.text("That player is no longer online.", NamedTextColor.RED));
-            return;
-        }
+        if (target == null) return;
+
         Inventory inventory = Bukkit.createInventory(new MenuHolder(MENU_LEVEL, targetId), 27,
                 Component.text(choice.name() + " level", NamedTextColor.LIGHT_PURPLE));
         for (int level = 1; level <= 3; level++) {
@@ -315,12 +309,8 @@ public final class HeavensSorrowsFeature implements Listener {
         return null;
     }
 
-    private void grantEffect(Player payer, UUID targetId, String menuKind, int level) {
-        ItemStack clicked = payer.getOpenInventory().getTopInventory().getItem(payer.getOpenInventory().getTopInventory().first(Material.EXPERIENCE_BOTTLE));
-        // The level and selected effect are stored on the clicked menu item; read them directly instead.
-        if (clicked == null) return;
-        String key = clicked.getItemMeta().getPersistentDataContainer().get(effectKey, PersistentDataType.STRING);
-        EffectChoice choice = key == null ? null : effectByKey(key);
+    private void grantEffect(Player payer, UUID targetId, String effectKeyValue, int level) {
+        EffectChoice choice = effectByKey(effectKeyValue);
         Player target = Bukkit.getPlayer(targetId);
         if (choice == null || target == null || target.getGameMode() == GameMode.SPECTATOR) {
             payer.sendMessage(Component.text("The chosen player or effect is unavailable.", NamedTextColor.RED));
@@ -331,8 +321,10 @@ public final class HeavensSorrowsFeature implements Listener {
         payer.closeInventory();
         payer.sendMessage(Component.text("Granted " + choice.name() + " " + level + " to " + target.getName()
                 + " for " + EFFECT_COST + " souls.", NamedTextColor.GREEN));
-        if (!payer.equals(target)) target.sendMessage(Component.text("Heavens Sorrows granted you " + choice.name()
-                + " " + level + " for 60 seconds.", NamedTextColor.LIGHT_PURPLE));
+        if (!payer.equals(target)) {
+            target.sendMessage(Component.text("Heavens Sorrows granted you " + choice.name()
+                    + " " + level + " for 60 seconds.", NamedTextColor.LIGHT_PURPLE));
+        }
     }
 
     @EventHandler
@@ -346,7 +338,7 @@ public final class HeavensSorrowsFeature implements Listener {
             @Override
             public void run() {
                 if (!awaitingCoordinates.remove(id)) return;
-                if (input.equalsIgnoreCase("/cancel")) {
+                if (input.equalsIgnoreCase("/cancel") || input.equalsIgnoreCase("cancel")) {
                     player.sendMessage(Component.text("Teleport cancelled; no souls were spent.", NamedTextColor.GRAY));
                     return;
                 }
@@ -361,9 +353,7 @@ public final class HeavensSorrowsFeature implements Listener {
             player.sendMessage(Component.text("Enter exactly three coordinates: x y z. No souls were spent.", NamedTextColor.RED));
             return;
         }
-        final double x;
-        final double y;
-        final double z;
+        double x, y, z;
         try {
             x = Double.parseDouble(parts[0]);
             y = Double.parseDouble(parts[1]);
@@ -383,7 +373,8 @@ public final class HeavensSorrowsFeature implements Listener {
         }
         Location destination = new Location(world, x, y, z, player.getLocation().getYaw(), player.getLocation().getPitch());
         if (!world.getWorldBorder().isInside(destination)
-                || !destination.getBlock().isPassable() || !destination.clone().add(0, 1, 0).getBlock().isPassable()) {
+                || !destination.getBlock().isPassable()
+                || !destination.clone().add(0, 1, 0).getBlock().isPassable()) {
             player.sendMessage(Component.text("That destination is blocked or outside the world border. No souls were spent.", NamedTextColor.RED));
             return;
         }
@@ -415,8 +406,6 @@ public final class HeavensSorrowsFeature implements Listener {
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        UUID id = event.getPlayer().getUniqueId();
-        awaitingCoordinates.remove(id);
-        effectTargets.remove(id);
+        awaitingCoordinates.remove(event.getPlayer().getUniqueId());
     }
 }
