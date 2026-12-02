@@ -18,7 +18,6 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
-import org.bukkit.entity.Mob;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Vex;
 import org.bukkit.event.EventHandler;
@@ -85,6 +84,12 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        // Only handle the newly-added Lesser Seraph command here.
+        // All existing commands must continue through WrathPlugin.onCommand.
+        if (!command.getName().equalsIgnoreCase("lesserseraph")) {
+            return super.onCommand(sender, command, label, args);
+        }
+
         Player target;
         if (args.length > 0) {
             target = getServer().getPlayerExact(args[0]);
@@ -120,7 +125,7 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
         vex.getPersistentDataContainer().set(lesserSeraphKey, PersistentDataType.BYTE, (byte) 1);
         vex.addPotionEffect(new org.bukkit.potion.PotionEffect(
                 org.bukkit.potion.PotionEffectType.RESISTANCE, Integer.MAX_VALUE, 0, false, false));
-        if (vex instanceof Mob mob) mob.setTarget(owner);
+        vex.setTarget(owner);
 
         EntityEquipment equipment = vex.getEquipment();
         if (equipment != null) {
@@ -157,7 +162,7 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
 
                 state.ticks += 10;
                 state.bar.setProgress(Math.max(0.0, Math.min(1.0, vex.getHealth() / vex.getMaxHealth())));
-                if (vex instanceof Mob mob && mob.getTarget() == null) mob.setTarget(target);
+                if (vex.getTarget() == null) vex.setTarget(target);
                 drawLesserWings(vex, state.ticks);
 
                 if (state.ticks % JUDGMENT_INTERVAL_TICKS == 0
