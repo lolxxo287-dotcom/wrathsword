@@ -1,4 +1,3 @@
-
 package me.wrath;
 
 import net.kyori.adventure.text.Component;
@@ -43,6 +42,11 @@ import org.bukkit.World;
 import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.Lightable;
+import org.bukkit.boss.BarColor;
+import org.bukkit.boss.BarStyle;
+import org.bukkit.boss.BossBar;
+import org.bukkit.entity.Enemy;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Fireball;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -132,6 +136,38 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final long POWER_COOLDOWN_MS = 60000;        // 60 seconds between uses of each power
     private static final long FIREBALL_COOLDOWN_MS = 500;       // shift + left-click while horned
 
+    // ---- Souls ----
+    private static final int SOUL_MAX_LEVEL = 5;
+    private static final int SOUL_BASE_COST = 25;               // level 1 costs 25 souls, then 50, 100, 200, 400
+
+    // ---- The Demon (boss) ----
+    private static final double DEMON_HEALTH = 400.0;           // 200 hearts
+    private static final int DEMON_SOULS = 150;                 // every player near the kill gets this many souls
+    private static final int DEMON_MINIONS = 6;                 // servants it calls at half health
+
+    // ---- The Seraph (boss) ----
+    private static final int SERAPH_DEMON_KILLS = 15;           // demons you must slay to draw it out
+    private static final double SERAPH_HEALTH = 600.0;          // 300 hearts (fight mode)
+    private static final int SERAPH_SOULS = 300;                // souls for slaying it, on top of Pride
+    private static final int SERAPH_SPAWN_DELAY_TICKS = 100;    // it arrives 5 seconds after the 15th demon falls
+    private static final int SERAPH_BLESSING_TICKS = 160;       // gift mode: stay near it for 8 seconds
+    private static final int SERAPH_TIMEOUT_TICKS = 2400;       // it leaves after 2 minutes if ignored
+
+    // ---- Trials (/trial) ----
+    private static final int TRIAL_HALF = 15;                   // chamber is 31x31
+    private static final int TRIAL_HEIGHT = 13;                // floor to ceiling
+    private static final int TRIAL_BUILD_COLUMNS_PER_TICK = 60;
+    private static final int TRIAL_WAVES = 4;
+    private static final int TRIAL_FIRST_SIZE = 6;             // enemies in wave 1
+    private static final int TRIAL_SIZE_GROWTH = 3;            // extra enemies each wave
+    private static final int TRIAL_WAVE_DELAY_SECONDS = 6;
+    private static final double TRIAL_TRIGGER_RADIUS = 10.0;   // walk this close to the vault to start the trial
+    private static final int TRIAL_ABANDON_SECONDS = 30;       // trial resets if everyone leaves for this long
+    private static final long TRIAL_OPEN_MS = 300_000;         // vault stays open 5 minutes
+    private static final long TRIAL_COOLDOWN_MS = 600_000;     // then recharges for 10 minutes
+    private static final int TRIAL_RANDOM_MIN = 200;           // random trials appear this far from world spawn...
+    private static final int TRIAL_RANDOM_MAX = 1200;          // ...and no farther than this
+
     // ---- Events (/events) ----
     private static final int ARENA_RADIUS = 50;                // arena is 100 blocks across
     private static final int ARENA_WALL_HEIGHT = 30;           // wall height at the edge
@@ -147,7 +183,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int WAVE_DELAY_SECONDS = 8;           // pause between waves
     private static final int FINAL_WAVE_RAVAGERS = 2;          // extra heavy hitters in the last wave
     private static final Set<EntityType> ARMORABLE_MOBS = Set.of(
-            EntityType.HUSK, EntityType.VINDICATOR, EntityType.PILLAGER, EntityType.WITHER_SKELETON);
+            EntityType.HUSK, EntityType.VINDICATOR, EntityType.PILLAGER, EntityType.WITHER_SKELETON,
+            EntityType.ZOMBIE, EntityType.SKELETON);
     private static final int ARENA_RESTORE_DELAY_TICKS = 600;  // arena collapses 30 seconds after someone claims
     private static final List<String> EVENT_WEAPONS = List.of(
             "wrath", "patience", "sloth", "diligence", "envy",
@@ -250,6 +287,49 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, BukkitTask> wingTasks = new HashMap<>();
     private final Map<UUID, BukkitTask> hornTasks = new HashMap<>();
     private final Map<UUID, Boolean> wingHadFlight = new HashMap<>();
+
+    private enum TrialState { IDLE, ACTIVE, COMPLETE, COOLDOWN }
+
+    private static class TrialSite {
+        String type;                           // "SIN" or "VIRTUE"
+        World world;
+        int cx, cy, cz;                        // cy is the floor level
+        TrialState state = TrialState.IDLE;
+        int wave = 0;
+        boolean waveActive = false;
+        int countdown = 3;
+        int emptySeconds = 0;
+        long stateUntil = 0;
+        final Set<UUID> mobs = new HashSet<>();
+        final Set<Block> pedestal = new HashSet<>();
+        Block vaultBlock;
+        ItemDisplay display;
+    }
+
+    private final List<TrialSite> trials = new ArrayList<>();
+    private boolean trialBuilding = false;
+    private NamespacedKey trialKey;
+
+    private final Map<UUID, Integer> souls = new HashMap<>();
+    private final Map<UUID, Integer> enhanceLevels = new HashMap<>();
+    private boolean soulsDirty = false;
+    private NamespacedKey demonKey;
+    private final List<BossBar> demonBars = new ArrayList<>();
+
+    private static class SeraphState {
+        UUID owner;
+        String mode;               // "GIFT" or "FIGHT"
+        LivingEntity entity;
+        BossBar bar;
+        int ritual = 0;            // gift mode progress
+        int idle = 0;              // how long it has been waiting
+        boolean phaseTwo = false;
+    }
+
+    private NamespacedKey seraphKey;
+    private final Map<UUID, Integer> demonKills = new HashMap<>();
+    private final Map<UUID, SeraphState> seraphs = new HashMap<>();
+    private final Set<UUID> seraphPending = new HashSet<>();
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -300,6 +380,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         prideKey = new NamespacedKey(this, "pride_helmet");
         dogsKey = new NamespacedKey(this, "dogs_rod");
         loadGames();
+        trialKey = new NamespacedKey(this, "trial_display");
+        demonKey = new NamespacedKey(this, "demon");
+        seraphKey = new NamespacedKey(this, "seraph");
+        loadSouls();
+        getServer().getScheduler().runTaskTimer(this, () -> {
+            if (soulsDirty) saveSouls();
+        }, 600L, 600L);
+        loadTrials();
+        getServer().getScheduler().runTaskTimer(this, this::tickTrials, 20L, 20L);
         getServer().getScheduler().runTaskTimer(this, this::tickPowers, 5L, 5L);
         getServer().getOnlinePlayers().forEach(this::grantHostPermission);
         getServer().getScheduler().runTaskTimer(this, this::tickPride, PRIDE_CHECK_TICKS, PRIDE_CHECK_TICKS);
@@ -321,6 +410,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (activeEvent != null) restoreArenaNow(activeEvent);
         new ArrayList<>(wingTasks.keySet()).forEach(this::endWings);
         new ArrayList<>(hornTasks.keySet()).forEach(this::endHorns);
+        trials.forEach(this::removeTrialMobs);
+        saveSouls();
+        demonBars.forEach(BossBar::removeAll);
+        demonBars.clear();
+        new ArrayList<>(seraphs.keySet()).forEach(this::endSeraph);
     }
 
     private ItemStack createWrath() {
@@ -594,6 +688,33 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (cmd.getName().equalsIgnoreCase("souls")) {
+            handleSouls(sender, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("seraph")) {
+            handleSeraph(sender, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("demon")) {
+            if (!(sender instanceof Player p)) {
+                sender.sendMessage("Only players can summon the Demon.");
+                return true;
+            }
+            Vector ahead = p.getLocation().getDirection().setY(0);
+            if (ahead.lengthSquared() < 0.001) ahead = new Vector(0, 0, 1);
+            Location spot = p.getLocation().add(ahead.normalize().multiply(8));
+            if (!spot.getBlock().isPassable() || !spot.clone().add(0, 1, 0).getBlock().isPassable()) {
+                spot = p.getLocation();
+            }
+            spawnDemon(spot, null);
+            p.sendMessage(Component.text("You summoned the Demon.", NamedTextColor.DARK_RED));
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("trial")) {
+            handleTrial(sender, args);
+            return true;
+        }
         if (cmd.getName().equalsIgnoreCase("games")) {
             // Hidden command: only RyzetheMC. Everyone else is told it doesn't exist.
             if (!(sender instanceof Player host) || !host.getName().equalsIgnoreCase(GAMES_HOST)) {
@@ -814,6 +935,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         removePride(event.getPlayer());
         endWings(id);
         endHorns(id);
+        endSeraph(id);
+        seraphPending.remove(id);
         wingCooldowns.remove(id);
         hornCooldowns.remove(id);
         fireballCooldowns.remove(id);
@@ -1050,12 +1173,12 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         gamesActive = true;
         for (Player p : getServer().getOnlinePlayers()) {
-            if (!powers.containsKey(p.getUniqueId())) assignRandomPower(p);
-            else announcePower(p, powers.get(p.getUniqueId()));
+            String power = powers.get(p.getUniqueId());
+            if (power != null) announcePower(p, power); // roles are only earned in trials
         }
         saveGames();
         Title title = Title.title(Component.text("THE GAMES BEGIN", NamedTextColor.DARK_RED)
-                .decoration(TextDecoration.BOLD, true), Component.text("Sins or Virtues. Choose your fate.", NamedTextColor.GRAY));
+                .decoration(TextDecoration.BOLD, true), Component.text("Earn your power in the trials.", NamedTextColor.GRAY));
         for (Player p : getServer().getOnlinePlayers()) {
             p.showTitle(title);
             p.playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.8f, 1.0f);
@@ -1078,13 +1201,6 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         powerActive.clear();
         saveGames();
         getServer().broadcast(Component.text("The Games have ended.", NamedTextColor.GRAY));
-    }
-
-    private void assignRandomPower(Player p) {
-        String power = java.util.concurrent.ThreadLocalRandom.current().nextBoolean() ? "SIN" : "VIRTUE";
-        powers.put(p.getUniqueId(), power);
-        saveGames();
-        announcePower(p, power);
     }
 
     private void announcePower(Player p, String power) {
@@ -1137,8 +1253,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 endWings(id);
                 endHorns(id);
                 clearPowerEffects(target);
-                if (gamesActive) assignRandomPower(target);
-                else saveGames();
+                saveGames();
                 sender.sendMessage(Component.text("Removed " + target.getName() + "'s Archangel power.", NamedTextColor.GREEN));
             }
             default -> sender.sendMessage(Component.text("Usage: /archangel <give|remove> <player>", NamedTextColor.RED));
@@ -1149,30 +1264,43 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public void onJoin(PlayerJoinEvent event) {
         Player p = event.getPlayer();
         grantHostPermission(p);
-        if (gamesActive && !powers.containsKey(p.getUniqueId())) {
-            assignRandomPower(p);
-        }
     }
 
     // Keeps the permanent effects going while the Games are on
     private void tickPowers() {
         for (Player p : getServer().getOnlinePlayers()) {
             UUID id = p.getUniqueId();
-            String power = gamesActive ? powers.get(id) : null;
-            if (power == null) {
+            if (!gamesActive) {
                 if (powerActive.remove(id)) clearPowerEffects(p);
                 continue;
             }
             powerActive.add(id);
-            boolean sin = power.equals("SIN") || power.equals("ARCHANGEL");
-            boolean virtue = power.equals("VIRTUE") || power.equals("ARCHANGEL");
+            String power = powers.get(id);                 // null means human
+            int level = enhanceLevels.getOrDefault(id, 0); // bought with souls
+            boolean sin = "SIN".equals(power) || "ARCHANGEL".equals(power);
+            boolean virtue = "VIRTUE".equals(power) || "ARCHANGEL".equals(power);
+
             if (sin) {
-                applyCharityEffect(p, PotionEffectType.SPEED, SIN_SPEED_AMP);
-                applyCharityEffect(p, PotionEffectType.STRENGTH, SIN_STRENGTH_AMP);
+                int strength = SIN_STRENGTH_AMP + (level >= 2 ? 1 : 0) + (level >= 4 ? 1 : 0);
+                int speed = SIN_SPEED_AMP + (level >= 3 ? 1 : 0);
+                applyCharityEffect(p, PotionEffectType.SPEED, speed);
+                applyCharityEffect(p, PotionEffectType.STRENGTH, strength);
+                if (level >= 3) applyCharityEffect(p, PotionEffectType.FIRE_RESISTANCE, 0);
+                if (level >= 5) applyCharityEffect(p, PotionEffectType.RESISTANCE, 0);
             }
             if (virtue) {
-                applyCharityEffect(p, PotionEffectType.REGENERATION, VIRTUE_REGEN_AMP);
-                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, VIRTUE_HEALTH_BOOST_AMP);
+                int regen = VIRTUE_REGEN_AMP + (level >= 3 ? 1 : 0) + (level >= 5 ? 1 : 0);
+                int boost = VIRTUE_HEALTH_BOOST_AMP + (level >= 2 ? 1 : 0) + (level >= 4 ? 1 : 0);
+                applyCharityEffect(p, PotionEffectType.REGENERATION, regen);
+                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, boost);
+                if (level >= 3) applyCharityEffect(p, PotionEffectType.RESISTANCE, 0);
+            }
+            if (power == null && level > 0) {
+                applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, level >= 5 ? 1 : 0);
+                if (level >= 2) applyCharityEffect(p, PotionEffectType.SPEED, 0);
+                if (level >= 3) applyCharityEffect(p, PotionEffectType.RESISTANCE, 0);
+                if (level >= 4) applyCharityEffect(p, PotionEffectType.STRENGTH, 0);
+                if (level >= 5) applyCharityEffect(p, PotionEffectType.REGENERATION, 0);
             }
         }
     }
@@ -1180,7 +1308,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     // Only removes the permanent (infinite) effects the powers gave
     private void clearPowerEffects(Player p) {
         PotionEffectType[] types = {PotionEffectType.SPEED, PotionEffectType.STRENGTH,
-                PotionEffectType.REGENERATION, PotionEffectType.HEALTH_BOOST};
+                PotionEffectType.REGENERATION, PotionEffectType.HEALTH_BOOST,
+                PotionEffectType.FIRE_RESISTANCE, PotionEffectType.RESISTANCE};
         for (PotionEffectType type : types) {
             PotionEffect current = p.getPotionEffect(type);
             if (current != null && current.getDuration() == PotionEffect.INFINITE_DURATION) {
@@ -1215,12 +1344,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         long now = System.currentTimeMillis();
         Long last = wingCooldowns.get(id);
-        if (last != null && now - last < POWER_COOLDOWN_MS) {
-            sendCooldown(p, "Wings", POWER_COOLDOWN_MS - (now - last));
+        if (last != null && now - last < powerCooldown(p)) {
+            sendCooldown(p, "Wings", powerCooldown(p) - (now - last));
             return;
         }
         wingCooldowns.put(id, now);
 
+        int duration = powerDuration(p);
         wingHadFlight.put(id, p.getAllowFlight());
         p.setAllowFlight(true);
         p.setFlying(true);
@@ -1232,7 +1362,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
             @Override
             public void run() {
-                if (!p.isOnline() || p.isDead() || ticks >= POWER_DURATION_TICKS) {
+                if (!p.isOnline() || p.isDead() || ticks >= duration) {
                     endWings(id);
                     return;
                 }
@@ -1263,13 +1393,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (hornTasks.containsKey(id)) return; // already horned
         long now = System.currentTimeMillis();
         Long last = hornCooldowns.get(id);
-        if (last != null && now - last < POWER_COOLDOWN_MS) {
-            sendCooldown(p, "Horns", POWER_COOLDOWN_MS - (now - last));
+        if (last != null && now - last < powerCooldown(p)) {
+            sendCooldown(p, "Horns", powerCooldown(p) - (now - last));
             return;
         }
         hornCooldowns.put(id, now);
+        int duration = powerDuration(p);
 
-        p.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, POWER_DURATION_TICKS, HORN_STRENGTH_AMP, false, true));
+        p.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, duration, HORN_STRENGTH_AMP + (enhanceLevel(p) >= 5 ? 1 : 0), false, true));
         p.getWorld().playSound(p.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.6f);
         p.sendActionBar(Component.text("Horns grown. Shift + left-click shoots fireballs.", NamedTextColor.DARK_RED));
 
@@ -1278,7 +1409,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
             @Override
             public void run() {
-                if (!p.isOnline() || p.isDead() || ticks >= POWER_DURATION_TICKS) {
+                if (!p.isOnline() || p.isDead() || ticks >= duration) {
                     endHorns(id);
                     return;
                 }
@@ -1312,7 +1443,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         Vector dir = p.getEyeLocation().getDirection().normalize();
         Fireball fb = p.launchProjectile(Fireball.class, dir.clone().multiply(1.5));
         fb.setDirection(dir);
-        fb.setYield(1.5f);
+        fb.setYield(1.5f + 0.3f * enhanceLevel(p));
         fb.setIsIncendiary(false);
         p.getWorld().playSound(p.getLocation(), Sound.ENTITY_BLAZE_SHOOT, 1.0f, 0.8f);
     }
@@ -1367,6 +1498,1425 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // ---------------- Souls ----------------
+
+    private static final String[] SIN_BONUS = {"Fireballs hit harder", "Strength +1",
+            "Speed +1 and Fire Resistance", "Strength +1", "Resistance and a stronger horn blast"};
+    private static final String[] VIRTUE_BONUS = {"", "Health Boost +1",
+            "Regeneration +1 and Resistance", "Health Boost +1", "Regeneration +1"};
+    private static final String[] HUMAN_BONUS = {"Health Boost", "Speed", "Resistance", "Strength",
+            "Regeneration and extra Health Boost"};
+
+    private void loadSouls() {
+        loadIntMap("souls", souls);
+        loadIntMap("enhance", enhanceLevels);
+        loadIntMap("demonkills", demonKills);
+    }
+
+    private void loadIntMap(String path, Map<UUID, Integer> target) {
+        ConfigurationSection sec = getConfig().getConfigurationSection(path);
+        if (sec == null) return;
+        for (String key : sec.getKeys(false)) {
+            try {
+                target.put(UUID.fromString(key), sec.getInt(key));
+            } catch (IllegalArgumentException ignored) {
+                // skip a bad entry
+            }
+        }
+    }
+
+    private void saveSouls() {
+        getConfig().set("souls", null);
+        for (Map.Entry<UUID, Integer> e : souls.entrySet()) {
+            getConfig().set("souls." + e.getKey(), e.getValue());
+        }
+        getConfig().set("enhance", null);
+        for (Map.Entry<UUID, Integer> e : enhanceLevels.entrySet()) {
+            getConfig().set("enhance." + e.getKey(), e.getValue());
+        }
+        getConfig().set("demonkills", null);
+        for (Map.Entry<UUID, Integer> e : demonKills.entrySet()) {
+            getConfig().set("demonkills." + e.getKey(), e.getValue());
+        }
+        saveConfig();
+        soulsDirty = false;
+    }
+
+    private String raceKey(UUID id) {
+        return powers.getOrDefault(id, "HUMAN");
+    }
+
+    private String raceName(String key) {
+        return switch (key) {
+            case "SIN" -> "Sin";
+            case "VIRTUE" -> "Virtue";
+            case "ARCHANGEL" -> "Archangel";
+            default -> "Human";
+        };
+    }
+
+    private int enhanceLevel(Player p) {
+        return enhanceLevels.getOrDefault(p.getUniqueId(), 0);
+    }
+
+    // Each enhancement level makes wings and horns last 2 seconds longer and recharge 8 seconds faster
+    private int powerDuration(Player p) {
+        return POWER_DURATION_TICKS + 40 * enhanceLevel(p);
+    }
+
+    private long powerCooldown(Player p) {
+        return Math.max(15000L, POWER_COOLDOWN_MS - 8000L * enhanceLevel(p));
+    }
+
+    private String enhanceBonus(String race, int level) {
+        int i = level - 1;
+        if (race.equals("HUMAN")) return HUMAN_BONUS[i];
+        List<String> parts = new ArrayList<>();
+        if (race.equals("SIN") || race.equals("ARCHANGEL")) parts.add(SIN_BONUS[i]);
+        if ((race.equals("VIRTUE") || race.equals("ARCHANGEL")) && !VIRTUE_BONUS[i].isEmpty()) parts.add(VIRTUE_BONUS[i]);
+        String specific = String.join(" and ", parts);
+        String shared = "Your power lasts 2s longer and recharges 8s faster";
+        return specific.isEmpty() ? shared : specific + ". " + shared;
+    }
+
+    private int soulValue(EntityType type) {
+        return switch (type) {
+            case ENDER_DRAGON, WITHER -> 100;
+            case WARDEN -> 80;
+            case RAVAGER, ELDER_GUARDIAN -> 10;
+            case EVOKER, BREEZE, PIGLIN_BRUTE -> 5;
+            case WITHER_SKELETON, ENDERMAN, BLAZE, VINDICATOR, PILLAGER, GHAST, SHULKER, GUARDIAN, WITCH -> 3;
+            default -> 1;
+        };
+    }
+
+    private void addSouls(Player p, int amount, Location from) {
+        if (amount <= 0) return;
+        int total = souls.merge(p.getUniqueId(), amount, Integer::sum);
+        soulsDirty = true;
+
+        // A trail of souls flows from the kill into the killer
+        Location start = from.clone().add(0, 1, 0);
+        Location end = p.getLocation().add(0, 1, 0);
+        if (start.getWorld() != null && start.getWorld().equals(end.getWorld())) {
+            Vector step = end.toVector().subtract(start.toVector());
+            for (int i = 0; i <= 10; i++) {
+                Location pt = start.clone().add(step.clone().multiply(i / 10.0));
+                start.getWorld().spawnParticle(Particle.SOUL, pt, 1, 0.05, 0.05, 0.05, 0.01);
+            }
+        }
+        p.playSound(p.getLocation(), Sound.PARTICLE_SOUL_ESCAPE, 0.8f, 1.2f);
+        p.sendActionBar(Component.text("+" + amount + " soul" + (amount == 1 ? "" : "s")
+                + "  (" + total + " total)", NamedTextColor.AQUA));
+    }
+
+    // Kill a hostile mob and take its soul
+    @EventHandler
+    public void onSoulHarvest(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        Player killer = dead.getKiller();
+        if (killer == null || dead instanceof Player || !(dead instanceof Enemy)) return;
+        if (dead.getPersistentDataContainer().has(minionKey, PersistentDataType.STRING)) return; // your own summons
+        if ("boss".equals(dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING))) return; // handled below
+        if (dead.getPersistentDataContainer().has(seraphKey, PersistentDataType.STRING)) return; // handled separately
+        addSouls(killer, soulValue(dead.getType()), dead.getLocation());
+    }
+
+    private void handleSouls(CommandSender sender, String[] args) {
+        String sub = args.length == 0 ? "info" : args[0].toLowerCase();
+        switch (sub) {
+            case "info" -> {
+                if (sender instanceof Player p) showSouls(p);
+                else sender.sendMessage("Only players have souls.");
+            }
+            case "enhance" -> {
+                if (sender instanceof Player p) enhanceRace(p);
+                else sender.sendMessage("Only players can enhance.");
+            }
+            case "give", "reset" -> adminSouls(sender, sub, args);
+            default -> sender.sendMessage(Component.text("Usage: /souls [info|enhance]", NamedTextColor.RED));
+        }
+    }
+
+    private void showSouls(Player p) {
+        UUID id = p.getUniqueId();
+        String race = raceKey(id);
+        int level = enhanceLevels.getOrDefault(id, 0);
+        p.sendMessage(Component.text("Souls: ", NamedTextColor.AQUA)
+                .append(Component.text(String.valueOf(souls.getOrDefault(id, 0)), NamedTextColor.WHITE)));
+        p.sendMessage(Component.text("Race: " + raceName(race) + "   Enhancement: " + level + " / " + SOUL_MAX_LEVEL,
+                NamedTextColor.GRAY));
+        if (level >= SOUL_MAX_LEVEL) {
+            p.sendMessage(Component.text("Fully enhanced.", NamedTextColor.GOLD));
+        } else {
+            int cost = SOUL_BASE_COST * (1 << level);
+            p.sendMessage(Component.text("Next level costs " + cost + " souls: " + enhanceBonus(race, level + 1)
+                    + ". Use /souls enhance.", NamedTextColor.GRAY));
+        }
+    }
+
+    private void enhanceRace(Player p) {
+        UUID id = p.getUniqueId();
+        String race = raceKey(id);
+        int level = enhanceLevels.getOrDefault(id, 0);
+        if (level >= SOUL_MAX_LEVEL) {
+            p.sendMessage(Component.text("You are already fully enhanced.", NamedTextColor.GOLD));
+            return;
+        }
+        int cost = SOUL_BASE_COST * (1 << level);
+        int have = souls.getOrDefault(id, 0);
+        if (have < cost) {
+            p.sendMessage(Component.text("You need " + cost + " souls (you have " + have + "). Kill hostile mobs to collect more.",
+                    NamedTextColor.RED));
+            return;
+        }
+        souls.put(id, have - cost);
+        enhanceLevels.put(id, level + 1);
+        soulsDirty = true;
+        p.sendMessage(Component.text("Your " + raceName(race) + " race is now level " + (level + 1) + ": "
+                + enhanceBonus(race, level + 1) + ".", NamedTextColor.GREEN));
+        if (!gamesActive) {
+            p.sendMessage(Component.text("Enhancements take effect while the Games are running.", NamedTextColor.GRAY));
+        }
+        p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, p.getLocation().add(0, 1, 0), 40, 0.5, 0.9, 0.5, 0.05);
+        p.playSound(p.getLocation(), Sound.BLOCK_BEACON_POWER_SELECT, 1.0f, 1.3f);
+    }
+
+    private void adminSouls(CommandSender sender, String sub, String[] args) {
+        if (!sender.hasPermission("souls.admin")) {
+            sender.sendMessage(Component.text("You can't use that.", NamedTextColor.RED));
+            return;
+        }
+        if (args.length < 2) {
+            sender.sendMessage(Component.text("Usage: /souls " + sub + " <player>" + (sub.equals("give") ? " <amount>" : ""),
+                    NamedTextColor.RED));
+            return;
+        }
+        Player target = getServer().getPlayerExact(args[1]);
+        if (target == null) {
+            sender.sendMessage(Component.text("Player not found: " + args[1], NamedTextColor.RED));
+            return;
+        }
+        UUID id = target.getUniqueId();
+        if (sub.equals("give")) {
+            int amount;
+            try {
+                amount = args.length >= 3 ? Integer.parseInt(args[2]) : 0;
+            } catch (NumberFormatException e) {
+                amount = 0;
+            }
+            if (amount <= 0) {
+                sender.sendMessage(Component.text("Give a positive number of souls.", NamedTextColor.RED));
+                return;
+            }
+            addSouls(target, amount, target.getLocation());
+            sender.sendMessage(Component.text("Gave " + amount + " souls to " + target.getName() + ".", NamedTextColor.GREEN));
+        } else {
+            souls.remove(id);
+            enhanceLevels.remove(id);
+            soulsDirty = true;
+            clearPowerEffects(target);
+            sender.sendMessage(Component.text("Reset " + target.getName() + "'s souls and enhancements.", NamedTextColor.GREEN));
+        }
+    }
+
+    // ---------------- The Demon ----------------
+
+    private Player nearestPlayerTo(Location from, double range) {
+        Player best = null;
+        double bestDist = range * range;
+        for (Player p : from.getWorld().getPlayers()) {
+            if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR || p.getGameMode() == GameMode.CREATIVE) continue;
+            double d = p.getLocation().distanceSquared(from);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    // Spawns the Demon. If it belongs to an event, its servants count toward the final wave too.
+    private Entity spawnDemon(Location loc, ArenaEvent ev) {
+        World w = loc.getWorld();
+        Entity e = w.spawnEntity(loc, EntityType.WITHER_SKELETON);
+        if (!(e instanceof LivingEntity demon)) {
+            e.remove();
+            return null;
+        }
+        demon.customName(Component.text("The Demon", NamedTextColor.DARK_RED).decoration(TextDecoration.BOLD, true));
+        demon.setCustomNameVisible(true);
+        demon.setRemoveWhenFarAway(false);
+        demon.setMaxHealth(DEMON_HEALTH);
+        demon.setHealth(DEMON_HEALTH);
+        demon.setGlowing(true);
+        demon.getPersistentDataContainer().set(demonKey, PersistentDataType.STRING, "boss");
+
+        EntityEquipment eq = demon.getEquipment();
+        if (eq != null) {
+            eq.setHelmet(new ItemStack(Material.NETHERITE_HELMET));
+            eq.setChestplate(new ItemStack(Material.NETHERITE_CHESTPLATE));
+            eq.setLeggings(new ItemStack(Material.NETHERITE_LEGGINGS));
+            eq.setBoots(new ItemStack(Material.NETHERITE_BOOTS));
+            eq.setItemInMainHand(new ItemStack(Material.NETHERITE_AXE));
+            eq.setHelmetDropChance(0f);
+            eq.setChestplateDropChance(0f);
+            eq.setLeggingsDropChance(0f);
+            eq.setBootsDropChance(0f);
+            eq.setItemInMainHandDropChance(0f);
+        }
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION, 2, false, false));
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 0, false, false));
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, PotionEffect.INFINITE_DURATION, 0, false, false));
+        demon.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, PotionEffect.INFINITE_DURATION, 1, false, false));
+
+        w.strikeLightningEffect(loc);
+        w.playSound(loc, Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.6f);
+        Title title = Title.title(Component.text("THE DEMON AWAKENS", NamedTextColor.DARK_RED)
+                .decoration(TextDecoration.BOLD, true), Component.text("Slay it to claim its souls", NamedTextColor.GRAY));
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 100 * 100) p.showTitle(title);
+        }
+
+        BossBar bar = getServer().createBossBar("The Demon", BarColor.RED, BarStyle.SEGMENTED_10);
+        demonBars.add(bar);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+            boolean phaseTwo = false;
+
+            @Override
+            public void run() {
+                if (!demon.isValid() || demon.isDead()) {
+                    bar.removeAll();
+                    demonBars.remove(bar);
+                    cancel();
+                    return;
+                }
+                ticks += 10;
+                Location dl = demon.getLocation();
+                double max = demon.getMaxHealth();
+                bar.setProgress(Math.max(0.0, Math.min(1.0, demon.getHealth() / max)));
+                for (Player p : demon.getWorld().getPlayers()) {
+                    if (p.getLocation().distanceSquared(dl) <= 80 * 80) bar.addPlayer(p);
+                    else bar.removePlayer(p);
+                }
+                demon.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, dl.clone().add(0, 1, 0), 8, 0.5, 0.9, 0.5, 0.02);
+
+                Player target = nearestPlayerTo(dl, 60);
+                if (demon instanceof Mob m && target != null && m.getTarget() == null) m.setTarget(target);
+
+                // Phase two at half health: it enrages and calls its servants
+                if (!phaseTwo && demon.getHealth() <= max / 2) {
+                    phaseTwo = true;
+                    demon.addPotionEffect(new PotionEffect(PotionEffectType.SPEED, PotionEffect.INFINITE_DURATION, 1, false, false));
+                    demon.addPotionEffect(new PotionEffect(PotionEffectType.STRENGTH, PotionEffect.INFINITE_DURATION, 3, false, false));
+                    Title rage = Title.title(Component.text("THE DEMON RAGES", NamedTextColor.DARK_RED)
+                            .decoration(TextDecoration.BOLD, true), Component.text("It calls its servants...", NamedTextColor.GRAY));
+                    for (Player p : demon.getWorld().getPlayers()) {
+                        if (p.getLocation().distanceSquared(dl) <= 80 * 80) p.showTitle(rage);
+                    }
+                    demonMinions(demon, ev);
+                }
+
+                if (target != null && ticks % (phaseTwo ? 60 : 100) == 0) demonVolley(demon, target);
+                if (ticks % 160 == 0) demonNova(demon);
+            }
+        }.runTaskTimer(this, 10L, 10L);
+
+        return demon;
+    }
+
+    private void demonMinions(LivingEntity demon, ArenaEvent ev) {
+        World w = demon.getWorld();
+        for (int i = 0; i < DEMON_MINIONS; i++) {
+            double angle = 2 * Math.PI * i / DEMON_MINIONS;
+            Location spot = demon.getLocation().add(Math.cos(angle) * 3, 0, Math.sin(angle) * 3);
+            if (!spot.getBlock().isPassable()) spot = demon.getLocation();
+            Entity e = w.spawnEntity(spot, EntityType.WITHER_SKELETON);
+            e.getPersistentDataContainer().set(demonKey, PersistentDataType.STRING, "minion");
+            if (e instanceof LivingEntity le) buffWaveMob(le, EntityType.WITHER_SKELETON, 4);
+            if (e instanceof Mob m) {
+                Player t = nearestPlayerTo(spot, 60);
+                if (t != null) m.setTarget(t);
+            }
+            if (ev != null) ev.mobs.add(e.getUniqueId());
+            w.spawnParticle(Particle.SOUL_FIRE_FLAME, spot.clone().add(0, 1, 0), 15, 0.3, 0.6, 0.3, 0.05);
+        }
+        w.playSound(demon.getLocation(), Sound.ENTITY_EVOKER_PREPARE_SUMMON, 1.5f, 0.6f);
+    }
+
+    private void demonVolley(LivingEntity demon, Player target) {
+        Location from = demon.getEyeLocation();
+        Vector base = target.getEyeLocation().toVector().subtract(from.toVector()).normalize();
+        for (int i = -1; i <= 1; i++) {
+            Vector dir = base.clone().rotateAroundY(i * 0.25);
+            Fireball fb = demon.launchProjectile(Fireball.class, dir.clone().multiply(1.2));
+            fb.setDirection(dir);
+            fb.setYield(1.5f);
+            fb.setIsIncendiary(false);
+        }
+        demon.getWorld().playSound(from, Sound.ENTITY_BLAZE_SHOOT, 1.5f, 0.6f);
+    }
+
+    // A ring of fire that burns and throws back anyone close
+    private void demonNova(LivingEntity demon) {
+        Location c = demon.getLocation();
+        World w = c.getWorld();
+        for (double r = 2; r <= 8; r += 2) {
+            for (int i = 0; i < 40; i++) {
+                double a = 2 * Math.PI * i / 40;
+                w.spawnParticle(Particle.FLAME, c.clone().add(Math.cos(a) * r, 0.3, Math.sin(a) * r), 1, 0, 0, 0, 0);
+            }
+        }
+        w.playSound(c, Sound.ENTITY_GENERIC_EXPLODE, 1.5f, 0.7f);
+        for (Player p : w.getPlayers()) {
+            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+            if (p.getLocation().distanceSquared(c) > 64) continue;
+            p.damage(10.0, demon);
+            p.setFireTicks(100);
+            Vector away = p.getLocation().toVector().subtract(c.toVector()).setY(0);
+            if (away.lengthSquared() > 0.01) p.setVelocity(away.normalize().multiply(1.2).setY(0.5));
+        }
+    }
+
+    @EventHandler
+    public void onDemonDeath(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        String tag = dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING);
+        if (tag == null) return;
+        event.getDrops().clear();
+        event.setDroppedExp(0);
+        if (!tag.equals("boss")) return;
+
+        Location loc = dead.getLocation();
+        World w = loc.getWorld();
+        w.strikeLightningEffect(loc);
+        w.spawnParticle(Particle.SOUL, loc.clone().add(0, 1, 0), 80, 0.8, 1.2, 0.8, 0.1);
+        w.playSound(loc, Sound.ENTITY_WITHER_DEATH, 2.0f, 0.7f);
+
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 80 * 80) {
+                addSouls(p, DEMON_SOULS, loc);
+                countDemonKill(p);
+            }
+        }
+        Player killer = dead.getKiller();
+        getServer().broadcast(Component.text("The Demon has fallen", NamedTextColor.DARK_RED)
+                .append(Component.text(killer != null ? " to " + killer.getName() : "", NamedTextColor.WHITE))
+                .append(Component.text("!", NamedTextColor.DARK_RED)));
+    }
+
+    // ---------------- The Seraph ----------------
+
+    private void giveOrDrop(Player p, ItemStack item) {
+        Map<Integer, ItemStack> leftover = p.getInventory().addItem(item);
+        leftover.values().forEach(i -> p.getWorld().dropItemNaturally(p.getLocation(), i));
+    }
+
+    // Virtues and Archangels are blessed; everyone else is judged
+    private String seraphModeFor(UUID id) {
+        String race = raceKey(id);
+        return (race.equals("VIRTUE") || race.equals("ARCHANGEL")) ? "GIFT" : "FIGHT";
+    }
+
+    private void countDemonKill(Player p) {
+        UUID id = p.getUniqueId();
+        int n = demonKills.merge(id, 1, Integer::sum);
+        soulsDirty = true;
+        if (n >= SERAPH_DEMON_KILLS) {
+            if (!seraphs.containsKey(id) && seraphPending.add(id)) queueSeraph(p);
+        } else {
+            p.sendMessage(Component.text("Demons slain: " + n + " / " + SERAPH_DEMON_KILLS, NamedTextColor.DARK_RED));
+        }
+    }
+
+    private void queueSeraph(Player p) {
+        UUID id = p.getUniqueId();
+        p.showTitle(Title.title(Component.text("The sky opens...", NamedTextColor.GOLD),
+                Component.text(SERAPH_DEMON_KILLS + " demons slain", NamedTextColor.GRAY)));
+        p.playSound(p.getLocation(), Sound.BLOCK_BEACON_ACTIVATE, 1.5f, 0.6f);
+        getServer().getScheduler().runTaskLater(this, () -> {
+            seraphPending.remove(id);
+            if (p.isOnline() && !seraphs.containsKey(id)) spawnSeraph(p, seraphModeFor(id));
+        }, SERAPH_SPAWN_DELAY_TICKS);
+    }
+
+    private boolean seraphHasRoom(Location c) {
+        int[][] offsets = {{0, 0, 0}, {2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2}, {0, 2, 0}, {0, 4, 0}};
+        for (int[] o : offsets) {
+            if (!c.clone().add(o[0], o[1], o[2]).getBlock().isPassable()) return false;
+        }
+        return true;
+    }
+
+    private Location findSeraphSpot(Player owner) {
+        Location base = owner.getLocation();
+        Vector fwd = base.getDirection().setY(0);
+        if (fwd.lengthSquared() < 0.001) fwd = new Vector(0, 0, 1);
+        fwd.normalize();
+        double[] turns = {0, 1.0, -1.0, 2.0, -2.0, Math.PI};
+        for (double turn : turns) {
+            Vector dir = fwd.clone().rotateAroundY(turn);
+            Location spot = base.clone().add(dir.multiply(10)).add(0, 2, 0);
+            if (seraphHasRoom(spot)) return spot;
+        }
+        return base.clone().add(0, 8, 0);
+    }
+
+    private void spawnSeraph(Player owner, String mode) {
+        UUID id = owner.getUniqueId();
+        if (seraphs.containsKey(id)) return;
+        Location spot = findSeraphSpot(owner);
+        World w = spot.getWorld();
+
+        // The body is an invisible ghast; the wings, eyes and halo are drawn with particles
+        Entity e = w.spawnEntity(spot, EntityType.GHAST);
+        if (!(e instanceof LivingEntity seraph)) {
+            e.remove();
+            return;
+        }
+        boolean gift = mode.equals("GIFT");
+        seraph.customName(Component.text("Seraph", NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true));
+        seraph.setCustomNameVisible(true);
+        seraph.setInvisible(true);
+        seraph.setSilent(true);
+        seraph.setGravity(false);
+        seraph.setRemoveWhenFarAway(false);
+        seraph.setPersistent(false);
+        seraph.setMaxHealth(SERAPH_HEALTH);
+        seraph.setHealth(SERAPH_HEALTH);
+        seraph.getPersistentDataContainer().set(seraphKey, PersistentDataType.STRING, id.toString());
+        if (gift) {
+            seraph.setAI(false);
+            seraph.setInvulnerable(true);
+        } else if (seraph instanceof Mob m) {
+            m.setTarget(owner);
+        }
+
+        BossBar bar = getServer().createBossBar(gift ? "The Seraph's Blessing" : "The Seraph",
+                gift ? BarColor.YELLOW : BarColor.WHITE, BarStyle.SEGMENTED_10);
+        bar.addPlayer(owner);
+
+        SeraphState st = new SeraphState();
+        st.owner = id;
+        st.mode = mode;
+        st.entity = seraph;
+        st.bar = bar;
+        seraphs.put(id, st);
+
+        w.strikeLightningEffect(spot);
+        w.playSound(spot, Sound.BLOCK_BELL_RESONATE, 2.0f, 0.6f);
+        w.playSound(spot, Sound.BLOCK_BEACON_AMBIENT, 2.0f, 0.5f);
+        Title title = Title.title(Component.text("THE SERAPH", NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true),
+                Component.text(gift ? "It descends to bless you." : "It descends to judge you.", NamedTextColor.GRAY));
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(spot) <= 100 * 100) p.showTitle(title);
+        }
+
+        new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                SeraphState state = seraphs.get(id);
+                if (state == null || state.entity != seraph || !seraph.isValid() || seraph.isDead()) {
+                    if (state != null && state.entity == seraph) endSeraph(id);
+                    cancel();
+                    return;
+                }
+                Player o = getServer().getPlayer(id);
+                if (o == null) {
+                    endSeraph(id);
+                    cancel();
+                    return;
+                }
+                ticks += 4;
+                drawSeraph(seraph, ticks);
+
+                if (state.mode.equals("GIFT")) {
+                    tickSeraphGift(state, o, seraph);
+                } else {
+                    tickSeraphFight(state, o, seraph, ticks);
+                }
+            }
+        }.runTaskTimer(this, 4L, 4L);
+    }
+
+    private void tickSeraphGift(SeraphState st, Player owner, LivingEntity seraph) {
+        // Turn to face the one it is blessing
+        Location sl = seraph.getLocation();
+        sl.setDirection(owner.getLocation().toVector().subtract(sl.toVector()));
+        seraph.teleport(sl);
+
+        boolean near = owner.getWorld().equals(sl.getWorld()) && owner.getLocation().distanceSquared(sl) <= 25 * 25;
+        st.idle += 4;
+        if (near) {
+            st.ritual += 4;
+            for (int y = 0; y <= 12; y++) { // a shaft of light over the one being blessed
+                owner.getWorld().spawnParticle(Particle.END_ROD, owner.getLocation().add(0, y, 0), 1, 0.15, 0, 0.15, 0.0);
+            }
+        }
+        st.bar.setProgress(Math.min(1.0, st.ritual / (double) SERAPH_BLESSING_TICKS));
+
+        if (st.ritual >= SERAPH_BLESSING_TICKS) {
+            giveOrDrop(owner, createTemperance());
+            demonKills.put(owner.getUniqueId(), 0);
+            soulsDirty = true;
+            owner.getWorld().spawnParticle(Particle.TOTEM_OF_UNDYING, owner.getLocation().add(0, 1, 0), 80, 0.6, 1.0, 0.6, 0.3);
+            owner.playSound(owner.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+            getServer().broadcast(Component.text("✦ ", NamedTextColor.GOLD)
+                    .append(Component.text(owner.getName(), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text(" was blessed by the Seraph with ", NamedTextColor.GOLD))
+                    .append(Component.text("Temperance", NamedTextColor.BLUE).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text("!", NamedTextColor.GOLD)));
+            endSeraph(owner.getUniqueId());
+        } else if (st.idle >= SERAPH_TIMEOUT_TICKS) {
+            owner.sendMessage(Component.text("The Seraph fades. It will return after another demon falls.", NamedTextColor.GRAY));
+            endSeraph(owner.getUniqueId());
+        }
+    }
+
+    private void tickSeraphFight(SeraphState st, Player owner, LivingEntity seraph, int ticks) {
+        if (owner.isDead()) {
+            owner.sendMessage(Component.text("The Seraph departs. It will return after another demon falls.", NamedTextColor.GRAY));
+            endSeraph(owner.getUniqueId());
+            return;
+        }
+        double max = seraph.getMaxHealth();
+        st.bar.setProgress(Math.max(0.0, Math.min(1.0, seraph.getHealth() / max)));
+        for (Player p : seraph.getWorld().getPlayers()) {
+            if (p.getLocation().distanceSquared(seraph.getLocation()) <= 80 * 80) st.bar.addPlayer(p);
+            else st.bar.removePlayer(p);
+        }
+        if (seraph instanceof Mob m && owner.getWorld().equals(seraph.getWorld())
+                && owner.getLocation().distanceSquared(seraph.getLocation()) <= 64 * 64) {
+            m.setTarget(owner);
+        }
+
+        if (!st.phaseTwo && seraph.getHealth() <= max / 2) {
+            st.phaseTwo = true;
+            Title t = Title.title(Component.text("THE SERAPH UNVEILS ITS EYES", NamedTextColor.GOLD)
+                    .decoration(TextDecoration.BOLD, true), Component.text("Judgment falls faster", NamedTextColor.GRAY));
+            for (Player p : seraph.getWorld().getPlayers()) {
+                if (p.getLocation().distanceSquared(seraph.getLocation()) <= 80 * 80) p.showTitle(t);
+            }
+        }
+        if (ticks % (st.phaseTwo ? 80 : 120) == 0) {
+            seraphJudgment(seraph, owner);
+            if (st.phaseTwo) { // in phase two, others near it are judged too
+                int extra = 0;
+                for (Player p : seraph.getWorld().getPlayers()) {
+                    if (extra >= 2) break;
+                    if (p.equals(owner) || p.getGameMode() == GameMode.SPECTATOR || p.getGameMode() == GameMode.CREATIVE) continue;
+                    if (p.getLocation().distanceSquared(seraph.getLocation()) <= 40 * 40) {
+                        seraphJudgment(seraph, p);
+                        extra++;
+                    }
+                }
+            }
+        }
+        if (ticks % 200 == 0) seraphGust(seraph);
+    }
+
+    // A circle of light marks the spot, then a pillar of light strikes it
+    private void seraphJudgment(LivingEntity seraph, Player target) {
+        Location spot = target.getLocation().clone();
+        World w = spot.getWorld();
+        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(240, 205, 90), 1.5f);
+        new BukkitRunnable() {
+            int t = 0;
+
+            @Override
+            public void run() {
+                t += 2;
+                for (int i = 0; i < 24; i++) {
+                    double a = 2 * Math.PI * i / 24;
+                    w.spawnParticle(Particle.DUST, spot.clone().add(Math.cos(a) * 3, 0.2, Math.sin(a) * 3), 1, 0, 0, 0, 0, gold);
+                }
+                if (t >= 30) {
+                    for (int y = 0; y < 30; y++) {
+                        w.spawnParticle(Particle.END_ROD, spot.clone().add(0, y, 0), 2, 0.25, 0, 0.25, 0.0);
+                    }
+                    w.playSound(spot, Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 1.5f, 1.4f);
+                    for (Player p : w.getPlayers()) {
+                        if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+                        double dx = p.getLocation().getX() - spot.getX();
+                        double dz = p.getLocation().getZ() - spot.getZ();
+                        if (dx * dx + dz * dz <= 9 && Math.abs(p.getLocation().getY() - spot.getY()) <= 4) {
+                            p.damage(14.0, seraph);
+                        }
+                    }
+                    cancel();
+                }
+            }
+        }.runTaskTimer(this, 0L, 2L);
+    }
+
+    // A beat of its wings that shoves everyone near it away
+    private void seraphGust(LivingEntity seraph) {
+        Location c = seraph.getLocation().add(0, 2, 0);
+        World w = c.getWorld();
+        for (double r = 2; r <= 10; r += 2) {
+            for (int i = 0; i < 40; i++) {
+                double a = 2 * Math.PI * i / 40;
+                w.spawnParticle(Particle.CLOUD, c.clone().add(Math.cos(a) * r, 0, Math.sin(a) * r), 1, 0, 0, 0, 0);
+            }
+        }
+        w.playSound(c, Sound.ENTITY_ENDER_DRAGON_FLAP, 2.0f, 0.6f);
+        for (Player p : w.getPlayers()) {
+            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+            if (p.getLocation().distanceSquared(c) > 100) continue;
+            p.damage(8.0, seraph);
+            Vector away = p.getLocation().toVector().subtract(c.toVector()).setY(0);
+            if (away.lengthSquared() > 0.01) p.setVelocity(away.normalize().multiply(1.4).setY(0.6));
+        }
+    }
+
+    private void endSeraph(UUID id) {
+        SeraphState st = seraphs.remove(id);
+        if (st == null) return;
+        st.bar.removeAll();
+        if (st.entity.isValid()) {
+            Location l = st.entity.getLocation().add(0, 2, 0);
+            l.getWorld().spawnParticle(Particle.END_ROD, l, 60, 1.5, 2.0, 1.5, 0.1);
+            st.entity.remove();
+        }
+    }
+
+    // Slaying the Seraph in fight mode earns Pride
+    @EventHandler
+    public void onSeraphDeath(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        String ownerText = dead.getPersistentDataContainer().get(seraphKey, PersistentDataType.STRING);
+        if (ownerText == null) return;
+        event.getDrops().clear();
+        event.setDroppedExp(0);
+
+        UUID ownerId;
+        try {
+            ownerId = UUID.fromString(ownerText);
+        } catch (IllegalArgumentException ex) {
+            return;
+        }
+        SeraphState st = seraphs.get(ownerId);
+        Location loc = dead.getLocation();
+        loc.getWorld().strikeLightningEffect(loc);
+        loc.getWorld().spawnParticle(Particle.END_ROD, loc.clone().add(0, 2, 0), 120, 2.0, 2.0, 2.0, 0.15);
+        loc.getWorld().playSound(loc, Sound.ENTITY_WITHER_DEATH, 2.0f, 1.4f);
+
+        Player killer = dead.getKiller();
+        if (st != null && st.mode.equals("FIGHT") && killer != null) {
+            giveOrDrop(killer, createPride());
+            addSouls(killer, SERAPH_SOULS, loc);
+            demonKills.put(ownerId, 0);
+            soulsDirty = true;
+            getServer().broadcast(Component.text("✦ ", NamedTextColor.GOLD)
+                    .append(Component.text(killer.getName(), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text(" slew the Seraph and claimed ", NamedTextColor.GOLD))
+                    .append(Component.text("Pride", NamedTextColor.LIGHT_PURPLE).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text("!", NamedTextColor.GOLD)));
+        }
+        endSeraph(ownerId);
+    }
+
+    private void handleSeraph(CommandSender sender, String[] args) {
+        Player target;
+        if (args.length >= 1) {
+            target = getServer().getPlayerExact(args[0]);
+            if (target == null) {
+                sender.sendMessage(Component.text("Player not found: " + args[0], NamedTextColor.RED));
+                return;
+            }
+        } else if (sender instanceof Player self) {
+            target = self;
+        } else {
+            sender.sendMessage("Usage: /seraph <player> [gift|fight]");
+            return;
+        }
+        String mode = seraphModeFor(target.getUniqueId());
+        if (args.length >= 2) {
+            if (args[1].equalsIgnoreCase("gift")) mode = "GIFT";
+            else if (args[1].equalsIgnoreCase("fight")) mode = "FIGHT";
+            else {
+                sender.sendMessage(Component.text("Mode must be gift or fight.", NamedTextColor.RED));
+                return;
+            }
+        }
+        if (seraphs.containsKey(target.getUniqueId())) {
+            sender.sendMessage(Component.text(target.getName() + " already has a Seraph.", NamedTextColor.RED));
+            return;
+        }
+        spawnSeraph(target, mode);
+        sender.sendMessage(Component.text("Summoned the Seraph (" + mode.toLowerCase() + ") for " + target.getName() + ".",
+                NamedTextColor.GOLD));
+    }
+
+    // Draws the Seraph: three pairs of feathered wings covered in eyes, a central eye, and a halo
+    private void drawSeraph(LivingEntity seraph, int ticks) {
+        World w = seraph.getWorld();
+        Location base = seraph.getLocation().add(0, 2.0, 0);
+        double yaw = Math.toRadians(seraph.getLocation().getYaw());
+        double fx = -Math.sin(yaw);
+        double fz = Math.cos(yaw);
+        double rx = -Math.cos(yaw);
+        double rz = -Math.sin(yaw);
+
+        Particle.DustOptions cream = new Particle.DustOptions(Color.fromRGB(228, 208, 172), 1.4f);
+        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(240, 205, 90), 1.5f);
+        Particle.DustOptions white = new Particle.DustOptions(Color.fromRGB(245, 240, 225), 1.2f);
+        Particle.DustOptions iris = new Particle.DustOptions(Color.fromRGB(120, 145, 125), 1.1f);
+        Particle.DustOptions pupil = new Particle.DustOptions(Color.fromRGB(35, 35, 35), 0.7f);
+
+        // Halo
+        for (int i = 0; i < 20; i++) {
+            double a = 2 * Math.PI * i / 20;
+            w.spawnParticle(Particle.DUST, base.clone().add(Math.cos(a), 2.7, Math.sin(a)), 1, 0, 0, 0, 0, gold);
+        }
+
+        // The great central eye
+        Location eye = base.clone().add(fx * 0.9, 0.3, fz * 0.9);
+        for (int i = 0; i < 16; i++) {
+            double a = 2 * Math.PI * i / 16;
+            double lat = Math.cos(a) * 0.8;
+            double up = Math.sin(a) * 0.4;
+            w.spawnParticle(Particle.DUST, eye.clone().add(rx * lat, up, rz * lat), 1, 0, 0, 0, 0, white);
+        }
+        w.spawnParticle(Particle.DUST, eye, 3, 0.15, 0.1, 0.15, 0, iris);
+        w.spawnParticle(Particle.DUST, eye.clone().add(fx * 0.1, 0, fz * 0.1), 1, 0, 0, 0, 0, pupil);
+
+        // Wings: {root height, start angle, end angle, length, flap direction}
+        double flap = Math.sin(ticks * 0.15) * 10;
+        double[][] pairs = {
+                {0.9, 40, 80, 4.2, 1},      // upper pair, swept up
+                {0.3, -5, 30, 5.6, 1},      // middle pair, wide
+                {-0.3, -30, -65, 4.0, -1}   // lower pair, swept down
+        };
+        for (double[] pair : pairs) {
+            for (int side = -1; side <= 1; side += 2) {
+                for (int f = 0; f < 5; f++) {
+                    double ang = Math.toRadians(pair[1] + (pair[2] - pair[1]) * f / 4.0 + flap * pair[4]);
+                    double len = pair[3] * (0.65 + 0.35 * (1 - Math.abs(f - 2) / 2.0)); // middle feathers longest
+                    for (int k = 0; k < 9; k++) {
+                        double s = 0.6 + 0.5 * k;
+                        if (s > len) break;
+                        double lat = 0.8 + s * Math.cos(ang);
+                        double up = pair[0] + s * Math.sin(ang);
+                        double back = 0.2 + s * 0.12;
+                        Location pt = base.clone().add(rx * lat * side - fx * back, up, rz * lat * side - fz * back);
+                        w.spawnParticle(Particle.DUST, pt, 1, 0.03, 0.03, 0.03, 0, cream);
+                        if (f == 2 && (k == 2 || k == 5 || k == 8)) { // an eye on the wing
+                            w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, iris);
+                            w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, pupil);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------- Trials ----------------
+
+    private void loadTrials() {
+        for (String entry : getConfig().getStringList("trials")) {
+            String[] parts = entry.split(";");
+            if (parts.length != 5) continue;
+            World w = getServer().getWorld(parts[1]);
+            if (w == null) continue;
+            try {
+                TrialSite site = new TrialSite();
+                site.type = parts[0];
+                site.world = w;
+                site.cx = Integer.parseInt(parts[2]);
+                site.cy = Integer.parseInt(parts[3]);
+                site.cz = Integer.parseInt(parts[4]);
+                setupTrialRefs(site);
+                trials.add(site);
+            } catch (NumberFormatException ignored) {
+                // skip a bad entry
+            }
+        }
+    }
+
+    private void saveTrials() {
+        List<String> lines = new ArrayList<>();
+        for (TrialSite t : trials) {
+            lines.add(t.type + ";" + t.world.getName() + ";" + t.cx + ";" + t.cy + ";" + t.cz);
+        }
+        getConfig().set("trials", lines);
+        saveConfig();
+    }
+
+    private String roleName(String type) {
+        return type.equals("SIN") ? "SINS" : "VIRTUES";
+    }
+
+    private NamedTextColor roleColor(String type) {
+        return type.equals("SIN") ? NamedTextColor.DARK_RED : NamedTextColor.WHITE;
+    }
+
+    private void handleTrial(CommandSender sender, String[] args) {
+        if (args.length == 0) {
+            sender.sendMessage(Component.text("Usage: /trial <search" + (sender.hasPermission("trial.spawn")
+                    ? "|spawn <sin|virtue> [here]" : "") + ">", NamedTextColor.RED));
+            return;
+        }
+        switch (args[0].toLowerCase()) {
+            case "search" -> trialSearch(sender);
+            case "spawn" -> trialSpawn(sender, args);
+            default -> sender.sendMessage(Component.text("Unknown option. Use /trial search.", NamedTextColor.RED));
+        }
+    }
+
+    private static final String[] DIRECTIONS = {"north", "north-east", "east", "south-east",
+            "south", "south-west", "west", "north-west"};
+
+    private void trialSearch(CommandSender sender) {
+        if (trials.isEmpty()) {
+            sender.sendMessage(Component.text("No trials have been found yet.", NamedTextColor.GRAY));
+            return;
+        }
+        Player player = sender instanceof Player pl ? pl : null;
+        List<TrialSite> sorted = new ArrayList<>(trials);
+        if (player != null) {
+            sorted.sort(java.util.Comparator.comparingDouble(t -> t.world.equals(player.getWorld())
+                    ? trialDistance(player, t) : Double.MAX_VALUE));
+        }
+
+        sender.sendMessage(Component.text("Trial chambers:", NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true));
+        for (TrialSite t : sorted) {
+            String status = switch (t.state) {
+                case IDLE -> "ready";
+                case ACTIVE -> "in progress";
+                case COMPLETE -> "vault open";
+                case COOLDOWN -> "recharging";
+            };
+            String where = "x " + t.cx + ", y " + (t.cy + 1) + ", z " + t.cz;
+            String extra = "";
+            if (player != null && t.world.equals(player.getWorld())) {
+                double dx = t.cx - player.getLocation().getX();
+                double dz = t.cz - player.getLocation().getZ();
+                double angle = Math.toDegrees(Math.atan2(dx, -dz));
+                if (angle < 0) angle += 360;
+                String dir = DIRECTIONS[(int) Math.round(angle / 45.0) % 8];
+                extra = " (" + Math.round(trialDistance(player, t)) + " blocks " + dir + ")";
+            } else if (player != null) {
+                extra = " (in " + t.world.getName() + ")";
+            }
+            sender.sendMessage(Component.text("Trial of ", NamedTextColor.GRAY)
+                    .append(Component.text(roleName(t.type), roleColor(t.type)).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text(": " + where + extra + " [" + status + "]", NamedTextColor.GRAY)));
+        }
+
+        // Point their compass at the nearest one
+        if (player != null) {
+            for (TrialSite t : sorted) {
+                if (t.world.equals(player.getWorld())) {
+                    player.setCompassTarget(new Location(t.world, t.cx + 0.5, t.cy, t.cz + 0.5));
+                    player.sendMessage(Component.text("Your compass now points to the nearest trial.", NamedTextColor.DARK_GRAY));
+                    break;
+                }
+            }
+        }
+    }
+
+    private double trialDistance(Player p, TrialSite t) {
+        double dx = t.cx - p.getLocation().getX();
+        double dz = t.cz - p.getLocation().getZ();
+        return Math.sqrt(dx * dx + dz * dz);
+    }
+
+    private void trialSpawn(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("trial.spawn")) {
+            sender.sendMessage(Component.text("You can't spawn trials.", NamedTextColor.RED));
+            return;
+        }
+        if (args.length < 2 || !(args[1].equalsIgnoreCase("sin") || args[1].equalsIgnoreCase("virtue"))) {
+            sender.sendMessage(Component.text("Usage: /trial spawn <sin|virtue> [here]", NamedTextColor.RED));
+            return;
+        }
+        String type = args[1].toUpperCase();
+        boolean here = args.length >= 3 && args[2].equalsIgnoreCase("here");
+
+        if (here) {
+            if (!(sender instanceof Player p)) {
+                sender.sendMessage("Only players can build a trial where they stand.");
+                return;
+            }
+            Location loc = p.getLocation();
+            int cy = loc.getBlockY() - 1;
+            if (!trialFitsVertically(loc.getWorld(), cy)) {
+                sender.sendMessage(Component.text("There isn't enough vertical space to build here.", NamedTextColor.RED));
+                return;
+            }
+            startTrialBuild(sender, type, loc.getWorld(), loc.getBlockX(), cy, loc.getBlockZ(), p);
+            return;
+        }
+
+        // Otherwise it appears somewhere out in the world, to be found with /trial search
+        World world = sender instanceof Player p ? p.getWorld() : getServer().getWorlds().get(0);
+        Location spot = findRandomTrialSpot(world);
+        if (spot == null) {
+            sender.sendMessage(Component.text("Couldn't find a good spot. Try again, or use /trial spawn "
+                    + type.toLowerCase() + " here.", NamedTextColor.RED));
+            return;
+        }
+        startTrialBuild(sender, type, world, spot.getBlockX(), spot.getBlockY(), spot.getBlockZ(), null);
+    }
+
+    private boolean trialFitsVertically(World w, int cy) {
+        return cy - 12 >= w.getMinHeight() && cy + TRIAL_HEIGHT + 2 < w.getMaxHeight();
+    }
+
+    private Location findRandomTrialSpot(World world) {
+        Location spawn = world.getSpawnLocation();
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        for (int attempt = 0; attempt < 25; attempt++) {
+            double angle = rnd.nextDouble() * 2 * Math.PI;
+            double dist = TRIAL_RANDOM_MIN + rnd.nextDouble() * (TRIAL_RANDOM_MAX - TRIAL_RANDOM_MIN);
+            int x = (int) Math.round(spawn.getX() + Math.cos(angle) * dist);
+            int z = (int) Math.round(spawn.getZ() + Math.sin(angle) * dist);
+            int y = world.getHighestBlockYAt(x, z);
+            Block ground = world.getBlockAt(x, y, z);
+            if (ground.isLiquid() || ground.getType().name().endsWith("_LEAVES")) continue;
+            if (!trialFitsVertically(world, y)) continue;
+            boolean tooClose = false;
+            for (TrialSite t : trials) {
+                if (t.world.equals(world) && Math.hypot(t.cx - x, t.cz - z) < 150) tooClose = true;
+            }
+            if (tooClose) continue;
+            return new Location(world, x, y, z);
+        }
+        return null;
+    }
+
+    private void startTrialBuild(CommandSender sender, String type, World world, int cx, int cy, int cz, Player teleportAfter) {
+        if (trialBuilding) {
+            sender.sendMessage(Component.text("A trial is already being built. Wait a moment.", NamedTextColor.RED));
+            return;
+        }
+        trialBuilding = true;
+
+        TrialSite site = new TrialSite();
+        site.type = type;
+        site.world = world;
+        site.cx = cx;
+        site.cy = cy;
+        site.cz = cz;
+
+        List<int[]> columns = new ArrayList<>();
+        for (int dx = -TRIAL_HALF; dx <= TRIAL_HALF; dx++) {
+            for (int dz = -TRIAL_HALF; dz <= TRIAL_HALF; dz++) columns.add(new int[]{dx, dz});
+        }
+        for (int dx = -1; dx <= 1; dx++) {                       // the walkway out of the entrance
+            for (int dz = TRIAL_HALF + 1; dz <= TRIAL_HALF + 8; dz++) columns.add(new int[]{dx, dz});
+        }
+
+        sender.sendMessage(Component.text("Building the trial chamber...", NamedTextColor.GRAY));
+        new BukkitRunnable() {
+            int index = 0;
+
+            @Override
+            public void run() {
+                int end = Math.min(index + TRIAL_BUILD_COLUMNS_PER_TICK, columns.size());
+                for (; index < end; index++) {
+                    buildTrialColumn(site, columns.get(index)[0], columns.get(index)[1]);
+                }
+                if (index >= columns.size()) {
+                    cancel();
+                    finishTrialBuild(site, sender, teleportAfter);
+                }
+            }
+        }.runTaskTimer(this, 0L, 1L);
+    }
+
+    private void setLitBulb(Block b) {
+        b.setType(Material.WAXED_COPPER_BULB, false);
+        if (b.getBlockData() instanceof Lightable l) {
+            l.setLit(true);
+            b.setBlockData(l, false);
+        }
+    }
+
+    // Tuff and copper, like a real trial chamber
+    private void buildTrialColumn(TrialSite site, int dx, int dz) {
+        World w = site.world;
+        int x = site.cx + dx;
+        int z = site.cz + dz;
+        int cy = site.cy;
+
+        // Support under the floor
+        for (int y = cy - 1; y >= cy - 12; y--) {
+            Block b = w.getBlockAt(x, y, z);
+            if (b.getType().isSolid()) break;
+            b.setType(Material.TUFF, false);
+        }
+
+        if (dz > TRIAL_HALF) { // walkway
+            w.getBlockAt(x, cy, z).setType(Material.TUFF_BRICKS, false);
+            for (int y = cy + 1; y <= cy + 5; y++) w.getBlockAt(x, y, z).setType(Material.AIR, false);
+            return;
+        }
+
+        // Floor
+        Material floor;
+        if (Math.abs(dx) <= 2 && Math.abs(dz) <= 2) floor = Material.CHISELED_TUFF;
+        else if (dx == 0 || dz == 0) floor = Material.WAXED_COPPER_GRATE;
+        else floor = ((dx + dz) & 1) == 0 ? Material.POLISHED_TUFF : Material.TUFF_BRICKS;
+        w.getBlockAt(x, cy, z).setType(floor, false);
+
+        // Walls and open space
+        boolean wall = Math.abs(dx) == TRIAL_HALF || Math.abs(dz) == TRIAL_HALF;
+        for (int y = cy + 1; y < cy + TRIAL_HEIGHT; y++) {
+            Block b = w.getBlockAt(x, y, z);
+            if (!wall) {
+                b.setType(Material.AIR, false);
+                continue;
+            }
+            int h = y - cy;
+            boolean door = dz == TRIAL_HALF && Math.abs(dx) <= 1 && h <= 4;
+            boolean frame = dz == TRIAL_HALF && ((Math.abs(dx) == 2 && h <= 5) || (Math.abs(dx) <= 1 && h == 5));
+            if (door) b.setType(Material.AIR, false);
+            else if (frame) b.setType(Material.WAXED_CHISELED_COPPER, false);
+            else if (h == 3 && Math.floorMod(dx + dz, 6) == 0) setLitBulb(b);
+            else if (h == 7 && Math.floorMod(dx + dz, 4) == 0) b.setType(Material.WAXED_COPPER_GRATE, false);
+            else if (h % 4 == 0) b.setType(Material.CHISELED_TUFF_BRICKS, false);
+            else b.setType(Material.TUFF_BRICKS, false);
+        }
+
+        // Ceiling with lit copper bulbs
+        Block roof = w.getBlockAt(x, cy + TRIAL_HEIGHT, z);
+        if (Math.floorMod(dx, 4) == 0 && Math.floorMod(dz, 4) == 0) setLitBulb(roof);
+        else roof.setType(Material.TUFF_BRICKS, false);
+    }
+
+    private void setupTrialRefs(TrialSite site) {
+        site.pedestal.clear();
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) site.pedestal.add(site.world.getBlockAt(site.cx + dx, site.cy + 1, site.cz + dz));
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) site.pedestal.add(site.world.getBlockAt(site.cx + dx, site.cy + 2, site.cz + dz));
+        }
+        site.vaultBlock = site.world.getBlockAt(site.cx, site.cy + 3, site.cz);
+        site.pedestal.add(site.vaultBlock);
+    }
+
+    private void finishTrialBuild(TrialSite site, CommandSender sender, Player teleportAfter) {
+        World w = site.world;
+
+        // Four copper-and-tuff pillars
+        int[][] spots = {{8, 8}, {8, -8}, {-8, 8}, {-8, -8}};
+        for (int[] c : spots) {
+            for (int y = site.cy + 1; y < site.cy + TRIAL_HEIGHT; y++) {
+                int h = y - site.cy;
+                w.getBlockAt(site.cx + c[0], y, site.cz + c[1])
+                        .setType(h % 3 == 0 ? Material.WAXED_COPPER_BLOCK : Material.CHISELED_TUFF, false);
+            }
+        }
+        // Three spawner-style nooks in the walls
+        int[][] nooks = {{TRIAL_HALF - 1, 0}, {-(TRIAL_HALF - 1), 0}, {0, -(TRIAL_HALF - 1)}};
+        for (int[] c : nooks) {
+            w.getBlockAt(site.cx + c[0], site.cy + 1, site.cz + c[1]).setType(Material.WAXED_CHISELED_COPPER, false);
+            w.getBlockAt(site.cx + c[0], site.cy + 2, site.cz + c[1]).setType(Material.WAXED_COPPER_GRATE, false);
+            setLitBulb(w.getBlockAt(site.cx + c[0], site.cy + 3, site.cz + c[1]));
+        }
+        // The vault pedestal
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) w.getBlockAt(site.cx + dx, site.cy + 1, site.cz + dz).setType(Material.TUFF_BRICKS, false);
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) w.getBlockAt(site.cx + dx, site.cy + 2, site.cz + dz).setType(Material.WAXED_CHISELED_COPPER, false);
+        }
+        setupTrialRefs(site);
+        site.vaultBlock.setType(Material.BEDROCK, false); // locked
+        ensureTrialDisplay(site);
+
+        trials.add(site);
+        saveTrials();
+        trialBuilding = false;
+
+        sender.sendMessage(Component.text("Trial of " + roleName(site.type) + " built at x " + site.cx
+                + ", y " + (site.cy + 1) + ", z " + site.cz + ".", NamedTextColor.GREEN));
+        if (teleportAfter != null && teleportAfter.isOnline()) {
+            teleportAfter.teleport(new Location(w, site.cx + 0.5, site.cy + 1, site.cz + TRIAL_HALF + 5.5, 180f, 0f));
+        }
+    }
+
+    private void ensureTrialDisplay(TrialSite site) {
+        if (site.display != null && site.display.isValid()) return;
+        Location loc = new Location(site.world, site.cx + 0.5, site.cy + 4.8, site.cz + 0.5);
+        for (Entity e : site.world.getNearbyEntities(loc, 1.5, 2, 1.5)) {
+            if (e instanceof ItemDisplay d && d.getPersistentDataContainer().has(trialKey, PersistentDataType.BYTE)) {
+                site.display = d;
+                return;
+            }
+        }
+        ItemStack icon = new ItemStack(site.type.equals("SIN") ? Material.FIRE_CHARGE : Material.FEATHER);
+        site.display = site.world.spawn(loc, ItemDisplay.class, d -> {
+            d.setItemStack(icon);
+            d.setBillboard(Display.Billboard.VERTICAL);
+            d.setGlowing(true);
+            d.getPersistentDataContainer().set(trialKey, PersistentDataType.BYTE, (byte) 1);
+            d.setTransformation(new org.bukkit.util.Transformation(
+                    new org.joml.Vector3f(), new org.joml.Quaternionf(),
+                    new org.joml.Vector3f(2f, 2f, 2f), new org.joml.Quaternionf()));
+        });
+    }
+
+    private void tickTrials() {
+        long now = System.currentTimeMillis();
+        for (TrialSite site : trials) {
+            if (!site.world.isChunkLoaded(site.cx >> 4, site.cz >> 4)) continue;
+
+            List<Player> near = new ArrayList<>();
+            boolean inside = false;
+            for (Player p : site.world.getPlayers()) {
+                if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR) continue;
+                double dx = p.getLocation().getX() - (site.cx + 0.5);
+                double dz = p.getLocation().getZ() - (site.cz + 0.5);
+                double d2 = dx * dx + dz * dz;
+                if (d2 <= 40 * 40) near.add(p);
+                if (d2 <= TRIAL_TRIGGER_RADIUS * TRIAL_TRIGGER_RADIUS && Math.abs(p.getLocation().getY() - site.cy) <= 8) {
+                    inside = true;
+                }
+            }
+            if (!near.isEmpty()) ensureTrialDisplay(site);
+            Location above = site.vaultBlock.getLocation().add(0.5, 1.6, 0.5);
+
+            switch (site.state) {
+                case IDLE -> {
+                    if (site.vaultBlock.getType() != Material.BEDROCK) site.vaultBlock.setType(Material.BEDROCK, false);
+                    if (!near.isEmpty()) site.world.spawnParticle(Particle.END_ROD, above, 2, 0.4, 0.5, 0.4, 0.02);
+                    if (inside) startTrial(site);
+                }
+                case ACTIVE -> tickTrialActive(site, near);
+                case COMPLETE -> {
+                    site.world.spawnParticle(Particle.TOTEM_OF_UNDYING, above, 6, 0.4, 0.5, 0.4, 0.02);
+                    if (now >= site.stateUntil) {
+                        site.vaultBlock.setType(Material.BEDROCK, false);
+                        site.state = TrialState.COOLDOWN;
+                        site.stateUntil = now + TRIAL_COOLDOWN_MS;
+                    }
+                }
+                case COOLDOWN -> {
+                    if (now >= site.stateUntil) site.state = TrialState.IDLE;
+                }
+            }
+        }
+    }
+
+    private void notifyTrial(TrialSite site, Component title, Component subtitle) {
+        for (Player p : site.world.getPlayers()) {
+            double dx = p.getLocation().getX() - site.cx;
+            double dz = p.getLocation().getZ() - site.cz;
+            if (dx * dx + dz * dz <= 40 * 40) p.showTitle(Title.title(title, subtitle));
+        }
+    }
+
+    private void startTrial(TrialSite site) {
+        site.state = TrialState.ACTIVE;
+        site.wave = 0;
+        site.waveActive = false;
+        site.countdown = 3;
+        site.emptySeconds = 0;
+        site.world.playSound(site.vaultBlock.getLocation(), Sound.BLOCK_TRIAL_SPAWNER_OMINOUS_ACTIVATE, 1.5f, 1.0f);
+        notifyTrial(site, Component.text("Trial of " + roleName(site.type), roleColor(site.type))
+                        .decoration(TextDecoration.BOLD, true),
+                Component.text("Survive " + TRIAL_WAVES + " waves", NamedTextColor.GRAY));
+    }
+
+    private void tickTrialActive(TrialSite site, List<Player> near) {
+        if (near.isEmpty()) {
+            site.emptySeconds++;
+            if (site.emptySeconds >= TRIAL_ABANDON_SECONDS) resetTrial(site);
+            return;
+        }
+        site.emptySeconds = 0;
+
+        if (site.waveActive) {
+            for (UUID id : site.mobs) {
+                Entity e = getServer().getEntity(id);
+                if (e instanceof Mob m && m.getTarget() == null) {
+                    Player target = nearestTrialPlayer(near, m.getLocation());
+                    if (target != null) m.setTarget(target);
+                }
+            }
+            site.mobs.removeIf(id -> {
+                Entity e = getServer().getEntity(id);
+                return e == null || !e.isValid();
+            });
+            if (site.mobs.isEmpty()) {
+                site.waveActive = false;
+                if (site.wave >= TRIAL_WAVES) {
+                    completeTrial(site);
+                } else {
+                    site.countdown = TRIAL_WAVE_DELAY_SECONDS;
+                    notifyTrial(site, Component.text("Wave " + site.wave + " cleared", roleColor(site.type)),
+                            Component.text("Next wave in " + TRIAL_WAVE_DELAY_SECONDS + " seconds", NamedTextColor.GRAY));
+                }
+            }
+        } else {
+            site.countdown--;
+            if (site.countdown <= 0) spawnTrialWave(site, near);
+        }
+    }
+
+    private Player nearestTrialPlayer(List<Player> candidates, Location from) {
+        Player best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (Player p : candidates) {
+            if (p.getGameMode() == GameMode.CREATIVE) continue;
+            double d = p.getLocation().distanceSquared(from);
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    private void spawnTrialWave(TrialSite site, List<Player> near) {
+        site.wave++;
+        site.waveActive = true;
+        boolean sin = site.type.equals("SIN");
+        boolean finalWave = site.wave >= TRIAL_WAVES;
+        int count = TRIAL_FIRST_SIZE + TRIAL_SIZE_GROWTH * (site.wave - 1);
+        int breezes = finalWave ? (sin ? 2 : 1) : 0;
+        EntityType[] pool = sin
+                ? new EntityType[]{EntityType.ZOMBIE, EntityType.SKELETON, EntityType.CAVE_SPIDER}
+                : new EntityType[]{EntityType.SKELETON, EntityType.SPIDER, EntityType.SILVERFISH};
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        int buffWave = site.wave + (sin ? 1 : 0); // sin trials are the harder, "ominous" ones
+
+        for (int i = 0; i < count + breezes; i++) {
+            EntityType type = i < count ? pool[rnd.nextInt(pool.length)] : EntityType.BREEZE;
+            Location spawn = null;
+            for (int tries = 0; tries < 6 && spawn == null; tries++) {
+                double angle = rnd.nextDouble() * 2 * Math.PI;
+                double dist = 6 + rnd.nextDouble() * 7;
+                Location candidate = new Location(site.world,
+                        site.cx + 0.5 + Math.cos(angle) * dist, site.cy + 1, site.cz + 0.5 + Math.sin(angle) * dist);
+                if (candidate.getBlock().isPassable() && candidate.clone().add(0, 1, 0).getBlock().isPassable()) {
+                    spawn = candidate;
+                }
+            }
+            if (spawn == null) continue;
+            Entity e = site.world.spawnEntity(spawn, type);
+            if (e instanceof LivingEntity le) buffWaveMob(le, type, buffWave);
+            e.setPersistent(false); // never saved, so nothing is left behind after a restart
+            if (e instanceof Mob m) {
+                Player target = nearestTrialPlayer(near, spawn);
+                if (target != null) m.setTarget(target);
+            }
+            site.mobs.add(e.getUniqueId());
+            site.world.spawnParticle(Particle.POOF, spawn.clone().add(0, 1, 0), 6, 0.3, 0.5, 0.3, 0.02);
+        }
+        notifyTrial(site, Component.text("Wave " + site.wave + " / " + TRIAL_WAVES, roleColor(site.type)),
+                Component.text(count + breezes + " enemies", NamedTextColor.GRAY));
+    }
+
+    private void completeTrial(TrialSite site) {
+        site.state = TrialState.COMPLETE;
+        site.stateUntil = System.currentTimeMillis() + TRIAL_OPEN_MS;
+        site.vaultBlock.setType(Material.GOLD_BLOCK, false);
+        notifyTrial(site, Component.text("Trial complete", roleColor(site.type)).decoration(TextDecoration.BOLD, true),
+                Component.text("Right-click the vault to claim " + roleName(site.type), NamedTextColor.GRAY));
+        site.world.playSound(site.vaultBlock.getLocation(), Sound.BLOCK_VAULT_OPEN_SHUTTER, 1.5f, 1.0f);
+    }
+
+    private void removeTrialMobs(TrialSite site) {
+        for (UUID id : site.mobs) {
+            Entity e = getServer().getEntity(id);
+            if (e != null) e.remove();
+        }
+        site.mobs.clear();
+    }
+
+    private void resetTrial(TrialSite site) {
+        removeTrialMobs(site);
+        site.state = TrialState.IDLE;
+        site.wave = 0;
+        site.waveActive = false;
+        site.vaultBlock.setType(Material.BEDROCK, false);
+    }
+
+    @EventHandler
+    public void onTrialVaultClick(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND || event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        Block clicked = event.getClickedBlock();
+        if (clicked == null) return;
+        TrialSite site = null;
+        for (TrialSite t : trials) {
+            if (t.pedestal.contains(clicked)) {
+                site = t;
+                break;
+            }
+        }
+        if (site == null) return;
+
+        event.setCancelled(true);
+        Player player = event.getPlayer();
+        switch (site.state) {
+            case IDLE -> player.sendActionBar(Component.text("Step closer to the vault to begin the trial", NamedTextColor.GRAY));
+            case ACTIVE -> player.sendActionBar(Component.text("Locked. Survive the waves (wave "
+                    + Math.max(site.wave, 1) + " of " + TRIAL_WAVES + ")", NamedTextColor.RED));
+            case COOLDOWN -> player.sendActionBar(Component.text("The vault is recharging", NamedTextColor.GRAY));
+            case COMPLETE -> claimRole(site, player);
+        }
+    }
+
+    private void claimRole(TrialSite site, Player player) {
+        UUID id = player.getUniqueId();
+        String current = powers.get(id);
+        if (current != null) {
+            player.sendMessage(Component.text("You already carry a role, and a role can't be changed.", NamedTextColor.GRAY));
+            return;
+        }
+        powers.put(id, site.type);
+        saveGames();
+        announcePower(player, site.type);
+        if (!gamesActive) {
+            player.sendMessage(Component.text("Your power wakes when the Games begin.", NamedTextColor.GRAY));
+        }
+        getServer().broadcast(Component.text("✦ ", NamedTextColor.GOLD)
+                .append(Component.text(player.getName(), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true))
+                .append(Component.text(" has earned the role of ", NamedTextColor.GOLD))
+                .append(Component.text(roleName(site.type), roleColor(site.type)).decoration(TextDecoration.BOLD, true))
+                .append(Component.text("!", NamedTextColor.GOLD)));
+        site.world.spawnParticle(Particle.TOTEM_OF_UNDYING, player.getLocation().add(0, 1, 0), 60, 0.6, 1.0, 0.6, 0.3);
+        player.playSound(player.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+    }
+
+    @EventHandler
+    public void onTrialBreak(BlockBreakEvent event) {
+        for (TrialSite t : trials) {
+            if (t.pedestal.contains(event.getBlock())) {
+                event.setCancelled(true);
+                return;
+            }
+        }
+    }
+
+    @EventHandler
+    public void onTrialExplode(EntityExplodeEvent event) {
+        for (TrialSite t : trials) {
+            event.blockList().removeIf(t.pedestal::contains);
+        }
+    }
+
+    @EventHandler
+    public void onTrialMobDeath(EntityDeathEvent event) {
+        UUID id = event.getEntity().getUniqueId();
+        for (TrialSite t : trials) {
+            if (t.mobs.contains(id)) {
+                event.getDrops().clear();
+                event.setDroppedExp(0);
+                return;
+            }
+        }
+    }
+
     // ---------------- Events ----------------
 
     @Override
@@ -1377,6 +2927,45 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             String prefix = args[0].toLowerCase();
             options.removeIf(o -> !o.startsWith(prefix));
             return options;
+        }
+        if (cmd.getName().equalsIgnoreCase("seraph")) {
+            if (args.length == 1) return null; // player names
+            if (args.length == 2) {
+                List<String> options = new ArrayList<>(List.of("gift", "fight"));
+                options.removeIf(o -> !o.startsWith(args[1].toLowerCase()));
+                return options;
+            }
+            return java.util.Collections.emptyList();
+        }
+        if (cmd.getName().equalsIgnoreCase("souls")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("info", "enhance"));
+                if (sender.hasPermission("souls.admin")) options.addAll(List.of("give", "reset"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            if (args.length == 2 && sender.hasPermission("souls.admin")
+                    && (args[0].equalsIgnoreCase("give") || args[0].equalsIgnoreCase("reset"))) {
+                return null; // player names
+            }
+            return java.util.Collections.emptyList();
+        }
+        if (cmd.getName().equalsIgnoreCase("trial")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("search"));
+                if (sender.hasPermission("trial.spawn")) options.add("spawn");
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            if (args.length == 2 && args[0].equalsIgnoreCase("spawn") && sender.hasPermission("trial.spawn")) {
+                List<String> options = new ArrayList<>(List.of("sin", "virtue"));
+                options.removeIf(o -> !o.startsWith(args[1].toLowerCase()));
+                return options;
+            }
+            if (args.length == 3 && args[0].equalsIgnoreCase("spawn") && sender.hasPermission("trial.spawn")) {
+                return new ArrayList<>(List.of("here"));
+            }
+            return java.util.Collections.emptyList();
         }
         if (cmd.getName().equalsIgnoreCase("games")) {
             if (sender instanceof Player p && p.getName().equalsIgnoreCase(GAMES_HOST) && args.length == 1) {
@@ -1773,9 +3362,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             ev.mobs.add(e.getUniqueId());
             ev.world.spawnParticle(Particle.POOF, spawn.clone().add(0, 1, 0), 6, 0.3, 0.5, 0.3, 0.02);
         }
+        if (finalWave) {
+            Entity demon = spawnDemon(new Location(ev.world, ev.cx + 15.5, ev.cy + 1, ev.cz + 0.5), ev);
+            if (demon != null) ev.mobs.add(demon.getUniqueId());
+        }
         notifyNearby(ev, Component.text("Wave " + ev.wave + " / " + EVENT_WAVES, ev.theme.color()),
-                Component.text(count + " enemies" + (finalWave ? " and " + FINAL_WAVE_RAVAGERS + " ravagers" : ""),
-                        NamedTextColor.GRAY));
+                Component.text(count + " enemies" + (finalWave
+                        ? ", " + FINAL_WAVE_RAVAGERS + " ravagers and THE DEMON" : ""), NamedTextColor.GRAY));
     }
 
     // Each wave hits harder: tougher, faster, stronger, and better armored
@@ -1805,7 +3398,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 eq.setChestplateDropChance(0f);
                 eq.setLeggingsDropChance(0f);
                 eq.setBootsDropChance(0f);
-                if (wave >= 3 && (type == EntityType.HUSK || type == EntityType.WITHER_SKELETON)) {
+                if (wave >= 3 && (type == EntityType.HUSK || type == EntityType.WITHER_SKELETON || type == EntityType.ZOMBIE)) {
                     String sword = wave >= 5 ? "NETHERITE" : wave >= 4 ? "DIAMOND" : "IRON";
                     eq.setItemInMainHand(new ItemStack(Material.valueOf(sword + "_SWORD")));
                     eq.setItemInMainHandDropChance(0f);
