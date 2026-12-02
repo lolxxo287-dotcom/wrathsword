@@ -1,0 +1,8 @@
+  heavenssorrows:
+    description: Gives a player the Heavens Sorrows book
+    usage: /heavenssorrows give <player>
+    permission: heavenssorrows.give
+  lesserseraph:
+    description: Summons a weaker Seraph for a player
+    usage: /lesserseraph [player]
+    permission: seraph.summon

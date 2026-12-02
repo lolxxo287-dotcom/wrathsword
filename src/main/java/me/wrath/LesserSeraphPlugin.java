@@ -3,6 +3,7 @@ package me.wrath;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -57,6 +58,8 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
     private final Map<EntityDamageByEntityEvent, Double> temperanceBaseDamage = new IdentityHashMap<>();
     private NamespacedKey lesserSeraphKey;
     private NamespacedKey temperanceKey;
+    private NamespacedKey heavensSorrowsKey;
+    private HeavensSorrowsFeature heavensSorrowsFeature;
 
     private static final class LesserSeraphState {
         private final UUID ownerId;
@@ -77,8 +80,16 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
         super.onEnable();
         lesserSeraphKey = new NamespacedKey(this, "lesser_seraph");
         temperanceKey = new NamespacedKey(this, "temperance_scythe");
-        PluginCommand command = getCommand("lesserseraph");
-        if (command != null) command.setExecutor(this);
+        heavensSorrowsKey = new NamespacedKey(this, "heavens_sorrows_book");
+
+        heavensSorrowsFeature = new HeavensSorrowsFeature(this);
+
+        PluginCommand lesserCommand = getCommand("lesserseraph");
+        if (lesserCommand != null) lesserCommand.setExecutor(this);
+
+        PluginCommand heavensCommand = getCommand("heavenssorrows");
+        if (heavensCommand != null) heavensCommand.setExecutor(this);
+
         getServer().getPluginManager().registerEvents(this, this);
     }
 
@@ -95,16 +106,18 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
     }
 
     @Override
-    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        // Only handle the newly-added Lesser Seraph command here.
-        // All existing commands must continue through WrathPlugin.onCommand.
+    public boolean onCommand(CommandSender sender, org.bukkit.command.Command command, String label, String[] args) {
+        if (command.getName().equalsIgnoreCase("heavenssorrows")) {
+            return handleHeavensSorrowsCommand(sender, args);
+        }
+
         if (!command.getName().equalsIgnoreCase("lesserseraph")) {
             return super.onCommand(sender, command, label, args);
         }
 
         Player target;
         if (args.length > 0) {
-            target = getServer().getPlayerExact(args[0]);
+            target = Bukkit.getPlayerExact(args[0]);
             if (target == null) {
                 sender.sendMessage(Component.text("Player not found: " + args[0], NamedTextColor.RED));
                 return true;
@@ -125,8 +138,60 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
         return true;
     }
 
+    private boolean handleHeavensSorrowsCommand(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("heavenssorrows.give")) {
+            sender.sendMessage(Component.text("You don't have permission to use that.", NamedTextColor.RED));
+            return true;
+        }
+
+        if (args.length == 0) {
+            if (sender instanceof Player player) {
+                giveHeavensSorrowsBook(player);
+                sender.sendMessage(Component.text("You received Heavens Sorrows.", NamedTextColor.GOLD));
+            } else {
+                sender.sendMessage("Usage: /heavenssorrows give <player>");
+            }
+            return true;
+        }
+
+        if (!args[0].equalsIgnoreCase("give") || args.length < 2) {
+            sender.sendMessage(Component.text("Usage: /heavenssorrows give <player>", NamedTextColor.RED));
+            return true;
+        }
+
+        Player target = Bukkit.getPlayerExact(args[1]);
+        if (target == null) {
+            sender.sendMessage(Component.text("Player not found: " + args[1], NamedTextColor.RED));
+            return true;
+        }
+
+        giveHeavensSorrowsBook(target);
+        target.sendMessage(Component.text("You received Heavens Sorrows.", NamedTextColor.GOLD));
+        sender.sendMessage(Component.text("Gave Heavens Sorrows to " + target.getName() + ".", NamedTextColor.GREEN));
+        return true;
+    }
+
+    private void giveHeavensSorrowsBook(Player player) {
+        ItemStack book = new ItemStack(Material.WRITTEN_BOOK);
+        ItemMeta meta = book.getItemMeta();
+        meta.displayName(Component.text("Heavens Sorrows", NamedTextColor.GOLD)
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Right-click to open its soul-bound choices", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Teleport: 10,000 souls", NamedTextColor.AQUA)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Grant an effect: 500 souls", NamedTextColor.LIGHT_PURPLE)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(heavensSorrowsKey, PersistentDataType.BYTE, (byte) 1);
+        book.setItemMeta(meta);
+
+        java.util.Map<Integer, ItemStack> remaining = player.getInventory().addItem(book);
+        remaining.values().forEach(item -> player.getWorld().dropItemNaturally(player.getLocation(), item));
+    }
+
     // Capture vanilla damage before WrathPlugin's original Temperance listener
-    // applies its old multiplier and crit chance.
     @EventHandler(priority = EventPriority.LOWEST)
     public void captureTemperanceBaseDamage(EntityDamageByEntityEvent event) {
         if (event.isCancelled() || !(event.getDamager() instanceof Player player)
@@ -136,9 +201,6 @@ public final class LesserSeraphPlugin extends WrathPlugin implements Listener, C
         temperanceBaseDamage.put(event, event.getDamage());
     }
 
-    // Replace the old Temperance result with 7x base damage and a 5% chance
-    // to triple that result. If the original listener did not alter damage
-    // (for example during an internal ability hit), leave the event unchanged.
     @EventHandler(priority = EventPriority.HIGHEST)
     public void applyTemperanceBalance(EntityDamageByEntityEvent event) {
         Double baseDamage = temperanceBaseDamage.remove(event);

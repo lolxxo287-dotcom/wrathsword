@@ -1,0 +1,3 @@
+  heavenssorrows.give:
+    description: Allows giving the Heavens Sorrows book
+    default: op
