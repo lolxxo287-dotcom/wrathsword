@@ -1,35 +1,153 @@
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
-  <modelVersion>4.0.0</modelVersion>
-  <groupId>me.wrath</groupId>
-  <artifactId>WrathSword</artifactId>
-  <version>1.0</version>
-  <packaging>jar</packaging>
-
-  <properties>
-    <maven.compiler.source>21</maven.compiler.source>
-    <maven.compiler.target>21</maven.compiler.target>
-    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-  </properties>
-
-  <repositories>
-    <repository>
-      <id>papermc</id>
-      <url>https://repo.papermc.io/repository/maven-public/</url>
-    </repository>
-  </repositories>
-
-  <dependencies>
-    <dependency>
-      <groupId>io.papermc.paper</groupId>
-      <artifactId>paper-api</artifactId>
-      <version>1.21.4-R0.1-SNAPSHOT</version>
-      <scope>provided</scope>
-    </dependency>
-  </dependencies>
-
-  <build>
-    <finalName>WrathSword</finalName>
-  </build>
-</project>
+name: WrathSword
+version: 1.0
+main: me.wrath.WrathPlugin
+api-version: "1.21"
+commands:
+  wrath:
+    description: Gives you the Wrath sword
+    usage: /wrath
+    permission: wrath.give
+  patience:
+    description: Gives you the Patience mace
+    usage: /patience
+    permission: patience.give
+  sloth:
+    description: Gives you the Sloth axe
+    usage: /sloth
+    permission: sloth.give
+  diligence:
+    description: Gives you the Diligence trident
+    usage: /diligence
+    permission: diligence.give
+  envy:
+    description: Gives you the Envy spear
+    usage: /envy
+    permission: envy.give
+  charity:
+    description: Gives you the Charity shield
+    usage: /charity
+    permission: charity.give
+  greed:
+    description: Gives you the Greed crossbow
+    usage: /greed
+    permission: greed.give
+  temperance:
+    description: Gives you the Temperance scythe
+    usage: /temperance
+    permission: temperance.give
+  pride:
+    description: Gives you the Pride helmet
+    usage: /pride
+    permission: pride.give
+  dogs:
+    description: Gives you the Dogs fishing rod
+    usage: /dogs
+    permission: dogs.give
+  events:
+    description: Builds a trial arena for a weapon
+    usage: /events <weapon|stop>
+    permission: events.run
+  announce:
+    description: Announces a message to the whole server
+    usage: /announce <message>
+    permission: announce.use
+  games:
+    usage: /games <start|end>
+    permission: wrath.games
+    permission-message: 'Unknown command. Type "/help" for help.'
+  archangel:
+    description: Gives or removes the Archangel power
+    usage: /archangel <give|remove> <player>
+    permission: archangel.use
+  trial:
+    description: Find trial chambers, where Sin and Virtue roles are earned
+    usage: /trial <search|spawn>
+  souls:
+    description: View and spend your souls to enhance your race
+    usage: /souls [info|enhance]
+  demon:
+    description: Summons the Demon boss
+    usage: /demon
+    permission: demon.summon
+  seraph:
+    description: Summons the Seraph for a player
+    usage: /seraph [player] [gift|fight]
+    permission: seraph.summon
+  gluttony:
+    description: Gives you the Gluttony crossbow
+    usage: /gluttony
+    permission: gluttony.give
+  clearcooldowns:
+    description: Clears weapon cooldowns
+    usage: /clearcooldowns [player]
+    permission: wrath.clearcooldowns
+  sinners:
+    description: Gives you all ten items
+    usage: /sinners
+    permission: sinners.give
+permissions:
+  wrath.give:
+    description: Allows giving yourself the Wrath sword
+    default: op
+  patience.give:
+    description: Allows giving yourself the Patience mace
+    default: op
+  sloth.give:
+    description: Allows giving yourself the Sloth axe
+    default: op
+  diligence.give:
+    description: Allows giving yourself the Diligence trident
+    default: op
+  wrath.clearcooldowns:
+    description: Allows clearing weapon cooldowns
+    default: op
+  sinners.give:
+    description: Allows giving yourself all weapons
+    default: op
+  envy.give:
+    description: Allows giving yourself the Envy spear
+    default: op
+  charity.give:
+    description: Allows giving yourself the Charity shield
+    default: op
+  gluttony.give:
+    description: Allows giving yourself the Gluttony crossbow
+    default: op
+  greed.give:
+    description: Allows giving yourself the Greed crossbow
+    default: op
+  temperance.give:
+    description: Allows giving yourself the Temperance scythe
+    default: op
+  pride.give:
+    description: Allows giving yourself the Pride helmet
+    default: op
+  dogs.give:
+    description: Allows giving yourself the Dogs rod
+    default: op
+  events.run:
+    description: Allows starting and stopping weapon events
+    default: op
+  announce.use:
+    description: Allows using /announce
+    default: op
+  wrath.games:
+    default: false
+  archangel.use:
+    description: Allows giving and removing the Archangel power
+    default: op
+  trial.spawn:
+    description: Allows spawning trial chambers
+    default: op
+  trial.search:
+    description: Allows finding trial chambers
+    default: true
+  souls.admin:
+    description: Allows giving souls and resetting players
+    default: op
+  demon.summon:
+    description: Allows summoning the Demon
+    default: op
+  seraph.summon:
+    description: Allows summoning the Seraph
+    default: op
