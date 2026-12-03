@@ -1,6 +1,6 @@
 name: WrathSword
 version: 1.0
-main: me.wrath.LesserSeraphPlugin
+main: me.wrath.WrathPlugin
 api-version: "1.21"
 commands:
   wrath:
@@ -73,14 +73,14 @@ commands:
     description: Summons the Seraph for a player
     usage: /seraph [player] [gift|fight]
     permission: seraph.summon
-  lesserseraph:
-    description: Summons a weaker Seraph for a player
-    usage: /lesserseraph [player]
-    permission: seraph.summon
-  heavenssorrows:
-    description: Gives a player the Heavens Sorrows book
-    usage: /heavenssorrows give <player>
-    permission: heavenssorrows.give
+  structure:
+    description: Builds and finds the Citadel of the Fallen at 0, 0
+    usage: /structure <build|info|tp>
+    permission: structure.build
+  fallenangel:
+    description: Summons the Fallen Angel or sets the Fallen Angel race
+    usage: /fallenangel <summon|give|remove> [player]
+    permission: fallen.admin
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -159,6 +159,9 @@ permissions:
   seraph.summon:
     description: Allows summoning the Seraph
     default: op
-  heavenssorrows.give:
-    description: Allows giving the Heavens Sorrows book
+  structure.build:
+    description: Allows building the Citadel
+    default: op
+  fallen.admin:
+    description: Allows summoning the Fallen Angel and setting its race
     default: op
