@@ -64,7 +64,7 @@ commands:
     usage: /trial <search|spawn>
   souls:
     description: View and spend your souls to enhance your race
-    usage: /souls [info|enhance|ascend|hud]
+    usage: /souls [info|enhance|ascend|hud|withdraw]
   demon:
     description: Summons the Demon boss
     usage: /demon
