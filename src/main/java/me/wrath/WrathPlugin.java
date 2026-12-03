@@ -43,6 +43,8 @@ import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import net.kyori.adventure.text.event.ClickEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.HeightMap;
@@ -346,6 +348,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Integer> enhanceLevels = new HashMap<>();
     private boolean soulsDirty = false;
     private NamespacedKey demonKey;
+    private NamespacedKey soulKey;          // marks an echo shard and holds its soul value
+    private NamespacedKey soulDropKey;      // who a dropped soul belongs to, and when it dropped
     private final List<BossBar> demonBars = new ArrayList<>();
 
     private final Map<UUID, Integer> kills = new HashMap<>();
@@ -436,6 +440,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         loadGames();
         trialKey = new NamespacedKey(this, "trial_display");
         demonKey = new NamespacedKey(this, "demon");
+        soulKey = new NamespacedKey(this, "soul_value");
+        soulDropKey = new NamespacedKey(this, "soul_drop");
         seraphKey = new NamespacedKey(this, "seraph");
         fallenKey = new NamespacedKey(this, "fallen_angel");
         loadCitadel();
@@ -1764,7 +1770,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if ("boss".equals(dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING))) return; // handled below
         if (dead.getPersistentDataContainer().has(seraphKey, PersistentDataType.STRING)) return; // handled separately
         if (dead.getPersistentDataContainer().has(fallenKey, PersistentDataType.STRING)) return; // handled separately
-        addSouls(killer, soulValue(dead.getType()), dead.getLocation());
+        dropSoul(dead.getLocation(), soulValue(dead.getType()), killer);
         addKill(killer);
     }
 
@@ -1786,6 +1792,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             case "hud" -> {
                 if (sender instanceof Player p) toggleHud(p);
                 else sender.sendMessage("Only players have a display.");
+            }
+            case "withdraw" -> {
+                if (sender instanceof Player p) withdrawSouls(p, args);
+                else sender.sendMessage("Only players have souls.");
             }
             case "give", "reset" -> adminSouls(sender, sub, args);
             default -> sender.sendMessage(Component.text("Usage: /souls [info|enhance]", NamedTextColor.RED));
@@ -2055,7 +2065,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
         for (Player p : w.getPlayers()) {
             if (p.getLocation().distanceSquared(loc) <= 80 * 80) {
-                addSouls(p, DEMON_SOULS, loc);
+                dropSoul(loc, DEMON_SOULS, p);
                 countDemonKill(p);
             }
         }
@@ -2064,6 +2074,154 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         getServer().broadcast(Component.text("The Demon has fallen", NamedTextColor.DARK_RED)
                 .append(Component.text(killer != null ? " to " + killer.getName() : "", NamedTextColor.WHITE))
                 .append(Component.text("!", NamedTextColor.DARK_RED)));
+    }
+
+    // ---------------- Soul shards (souls as echo shard items) ----------------
+
+    private ItemStack createSoulShard(int value) {
+        ItemStack shard = new ItemStack(Material.ECHO_SHARD);
+        ItemMeta meta = shard.getItemMeta();
+        meta.displayName(Component.text("Soul", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
+        meta.lore(List.of(
+                Component.text("Worth " + fmt(value) + " soul" + (value == 1 ? "" : "s"), NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Pick it up or right-click to absorb it", NamedTextColor.DARK_GRAY)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(soulKey, PersistentDataType.INTEGER, value);
+        shard.setItemMeta(meta);
+        return shard;
+    }
+
+    private int soulValueOf(ItemStack item) {
+        if (item == null || item.getType() != Material.ECHO_SHARD || !item.hasItemMeta()) return 0;
+        Integer value = item.getItemMeta().getPersistentDataContainer().get(soulKey, PersistentDataType.INTEGER);
+        return value == null ? 0 : value;
+    }
+
+    // A soul drops where a mob died. For 30 seconds only the one who earned it can take it.
+    private void dropSoul(Location loc, int value, Player owner) {
+        if (value <= 0) return;
+        World w = loc.getWorld();
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        Item item = w.dropItem(loc.clone().add(0, 0.5, 0), createSoulShard(value));
+        item.setVelocity(new Vector(rnd.nextDouble(-0.1, 0.1), 0.25, rnd.nextDouble(-0.1, 0.1)));
+        item.setGlowing(true);
+        item.setInvulnerable(true);
+        item.setPickupDelay(10);
+        item.customName(Component.text(value == 1 ? "Soul" : "Soul x" + fmt(value), NamedTextColor.AQUA));
+        item.setCustomNameVisible(true);
+        if (owner != null) {
+            item.getPersistentDataContainer().set(soulDropKey, PersistentDataType.STRING,
+                    owner.getUniqueId() + ";" + System.currentTimeMillis());
+        }
+        w.spawnParticle(Particle.SOUL, loc.clone().add(0, 1, 0), 10, 0.3, 0.4, 0.3, 0.02);
+    }
+
+    private boolean canTakeSoul(Item item, Player p) {
+        String tag = item.getPersistentDataContainer().get(soulDropKey, PersistentDataType.STRING);
+        if (tag == null) return true;
+        String[] parts = tag.split(";");
+        if (parts.length != 2) return true;
+        if (parts[0].equals(p.getUniqueId().toString())) return true;
+        try {
+            return System.currentTimeMillis() - Long.parseLong(parts[1]) >= 30000;
+        } catch (NumberFormatException e) {
+            return true;
+        }
+    }
+
+    // Absorbs as many shards from the stack as fit under the soul limit; returns how many were used
+    private int absorbShards(Player p, ItemStack stack, Location from) {
+        int value = soulValueOf(stack);
+        if (value <= 0) return 0;
+        int space = SOUL_LIMIT - souls.getOrDefault(p.getUniqueId(), 0);
+        if (space <= 0) return 0;
+        int needed = (int) Math.ceil(space / (double) value);
+        int used = Math.min(stack.getAmount(), needed);
+        addSouls(p, value * used, from);
+        return used;
+    }
+
+    @EventHandler
+    public void onSoulPickup(EntityPickupItemEvent event) {
+        Item item = event.getItem();
+        if (soulValueOf(item.getItemStack()) <= 0) return;
+        if (!(event.getEntity() instanceof Player p)) {
+            event.setCancelled(true); // mobs never take souls
+            return;
+        }
+        if (!canTakeSoul(item, p)) {
+            event.setCancelled(true); // someone else's kill
+            return;
+        }
+        if (souls.getOrDefault(p.getUniqueId(), 0) >= SOUL_LIMIT) return; // full: it goes into the inventory instead
+        event.setCancelled(true);
+        ItemStack stack = item.getItemStack();
+        int used = absorbShards(p, stack, item.getLocation());
+        int left = stack.getAmount() - used;
+        if (left <= 0) {
+            item.remove();
+        } else {
+            stack.setAmount(left);
+            item.setItemStack(stack);
+        }
+    }
+
+    @EventHandler
+    public void onSoulHopper(InventoryPickupItemEvent event) {
+        if (soulValueOf(event.getItem().getItemStack()) > 0) event.setCancelled(true);
+    }
+
+    // Right-click a soul in your hand to absorb it
+    @EventHandler
+    public void onSoulShardUse(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) return;
+        if (event.getAction() != Action.RIGHT_CLICK_AIR && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        Player p = event.getPlayer();
+        ItemStack held = p.getInventory().getItemInMainHand();
+        if (soulValueOf(held) <= 0) return;
+        event.setCancelled(true);
+
+        int used = absorbShards(p, held, p.getLocation());
+        if (used <= 0) {
+            p.sendActionBar(Component.text("You can't hold any more souls", NamedTextColor.GOLD));
+            return;
+        }
+        if (used >= held.getAmount()) {
+            p.getInventory().setItemInMainHand(null);
+        } else {
+            held.setAmount(held.getAmount() - used);
+            p.getInventory().setItemInMainHand(held);
+        }
+    }
+
+    // Turn some of your souls into a shard you can drop, trade or store
+    private void withdrawSouls(Player p, String[] args) {
+        if (args.length < 2) {
+            p.sendMessage(Component.text("Usage: /souls withdraw <amount>", NamedTextColor.RED));
+            return;
+        }
+        int amount;
+        try {
+            amount = Integer.parseInt(args[1]);
+        } catch (NumberFormatException e) {
+            amount = 0;
+        }
+        UUID id = p.getUniqueId();
+        int have = souls.getOrDefault(id, 0);
+        if (amount <= 0) {
+            p.sendMessage(Component.text("Give a positive number of souls.", NamedTextColor.RED));
+            return;
+        }
+        if (amount > have) {
+            p.sendMessage(Component.text("You only have " + fmt(have) + " souls.", NamedTextColor.RED));
+            return;
+        }
+        souls.put(id, have - amount);
+        soulsDirty = true;
+        giveOrDrop(p, createSoulShard(amount));
+        p.sendMessage(Component.text("You drew " + fmt(amount) + " souls into an echo shard. Drop it to trade it, or "
+                + "right-click it to take it back.", NamedTextColor.AQUA));
     }
 
     // ---------------- HUD, kills and final forms ----------------
@@ -2656,7 +2814,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (killer != null) addKill(killer);
         if (st != null && st.mode.equals("FIGHT") && killer != null) {
             giveOrDrop(killer, createPride());
-            addSouls(killer, SERAPH_SOULS, loc);
+            dropSoul(loc, SERAPH_SOULS, killer);
             demonKills.put(ownerId, 0);
             soulsDirty = true;
             getServer().broadcast(Component.text("✦ ", NamedTextColor.GOLD)
@@ -3096,12 +3254,12 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         w.playSound(loc, Sound.ENTITY_WITHER_DEATH, 2.0f, 0.5f);
 
         for (Player p : w.getPlayers()) {
-            if (p.getLocation().distanceSquared(loc) <= 80 * 80) addSouls(p, FALLEN_SOULS_NEAR, loc);
+            if (p.getLocation().distanceSquared(loc) <= 80 * 80) dropSoul(loc, FALLEN_SOULS_NEAR, p);
         }
         Player killer = dead.getKiller();
         if (killer != null) {
             addKill(killer);
-            addSouls(killer, FALLEN_SOULS_KILLER, loc);
+            dropSoul(loc, FALLEN_SOULS_KILLER, killer);
             UUID kid = killer.getUniqueId();
             if (!"ARCHANGEL".equals(powers.get(kid))) {
                 endWings(kid);
@@ -4208,7 +4366,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("souls")) {
             if (args.length == 1) {
-                List<String> options = new ArrayList<>(List.of("info", "enhance", "ascend", "hud"));
+                List<String> options = new ArrayList<>(List.of("info", "enhance", "ascend", "hud", "withdraw"));
                 if (sender.hasPermission("souls.admin")) options.addAll(List.of("give", "reset"));
                 options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
                 return options;
