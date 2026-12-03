@@ -43,6 +43,8 @@ import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import net.kyori.adventure.text.event.ClickEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.HeightMap;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.Directional;
@@ -141,6 +143,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     // ---- Souls ----
     private static final int SOUL_MAX_LEVEL = 5;
+    private static final int SOUL_LIMIT = 20000;                // the most souls anyone can hold; reaching it unlocks a final form
     private static final int SOUL_BASE_COST = 25;               // level 1 costs 25 souls, then 50, 100, 200, 400
 
     // ---- The Demon (boss) ----
@@ -345,6 +348,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private NamespacedKey demonKey;
     private final List<BossBar> demonBars = new ArrayList<>();
 
+    private final Map<UUID, Integer> kills = new HashMap<>();
+    private final Set<UUID> formUnlocked = new HashSet<>();               // reached the soul limit
+    private final Map<UUID, String> archangelPick = new HashMap<>();      // DEMON or SERAPH
+    private final Set<UUID> hudOff = new HashSet<>();
+    private final Map<UUID, Long> hudPause = new HashMap<>();
+    private int formTick = 0;
+
     private static class SeraphState {
         UUID owner;
         String mode;               // "GIFT" or "FIGHT"
@@ -431,6 +441,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         loadCitadel();
         getServer().getScheduler().runTaskTimer(this, this::tickCitadel, 20L, 20L);
         loadSouls();
+        getServer().getScheduler().runTaskTimer(this, this::tickHud, 20L, 20L);
+        getServer().getScheduler().runTaskTimer(this, this::tickForms, 4L, 4L);
         getServer().getScheduler().runTaskTimer(this, () -> {
             if (soulsDirty) saveSouls();
         }, 600L, 600L);
@@ -997,6 +1009,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         endHorns(id);
         endSeraph(id);
         seraphPending.remove(id);
+        hudPause.remove(id);
         endInvis(id);
         fallenFlightCooldowns.remove(id);
         fallenInvisCooldowns.remove(id);
@@ -1072,6 +1085,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     }
 
     private void sendCooldown(Player player, String ability, long remainingMs) {
+        hudPause.put(player.getUniqueId(), System.currentTimeMillis() + 1500);
         double seconds = Math.ceil(remainingMs / 100.0) / 10.0;
         player.sendActionBar(Component.text(ability + " ready in " + seconds + "s", NamedTextColor.GRAY));
     }
@@ -1239,6 +1253,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         for (Player p : getServer().getOnlinePlayers()) {
             String power = powers.get(p.getUniqueId());
             if (power != null) announcePower(p, power); // roles are only earned in trials
+            String form = currentForm(p.getUniqueId());
+            if (form != null) playTransformation(p, form);
         }
         saveGames();
         Title title = Title.title(Component.text("THE GAMES BEGIN", NamedTextColor.DARK_RED)
@@ -1282,7 +1298,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             }
             case "FALLEN_ANGEL" -> {
                 name = Component.text("FALLEN ANGEL", NamedTextColor.DARK_PURPLE);
-                hint = "F: fly 30s. Sprint + F: vanish 40s. Shift + F: stun mobs.";
+                hint = "F: vanish 40s. Sprint + F: fly 30s. Shift + F: stun mobs.";
             }
             default -> {
                 name = Component.text("VIRTUES", NamedTextColor.WHITE);
@@ -1371,6 +1387,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 if (level >= 4) applyCharityEffect(p, PotionEffectType.STRENGTH, 0);
                 if (level >= 5) applyCharityEffect(p, PotionEffectType.REGENERATION, 0);
             }
+            String form = currentForm(id);
+            if (form != null) applyFormEffects(p, form);
         }
     }
 
@@ -1584,6 +1602,32 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         loadIntMap("souls", souls);
         loadIntMap("enhance", enhanceLevels);
         loadIntMap("demonkills", demonKills);
+        loadIntMap("kills", kills);
+        for (String entry : getConfig().getStringList("formunlocked")) {
+            try {
+                formUnlocked.add(UUID.fromString(entry));
+            } catch (IllegalArgumentException ignored) {
+                // skip a bad entry
+            }
+        }
+        for (String entry : getConfig().getStringList("hudoff")) {
+            try {
+                hudOff.add(UUID.fromString(entry));
+            } catch (IllegalArgumentException ignored) {
+                // skip a bad entry
+            }
+        }
+        ConfigurationSection pickSec = getConfig().getConfigurationSection("archangelpick");
+        if (pickSec != null) {
+            for (String key : pickSec.getKeys(false)) {
+                try {
+                    String value = pickSec.getString(key);
+                    if (value != null) archangelPick.put(UUID.fromString(key), value);
+                } catch (IllegalArgumentException ignored) {
+                    // skip a bad entry
+                }
+            }
+        }
     }
 
     private void loadIntMap(String path, Map<UUID, Integer> target) {
@@ -1610,6 +1654,16 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         getConfig().set("demonkills", null);
         for (Map.Entry<UUID, Integer> e : demonKills.entrySet()) {
             getConfig().set("demonkills." + e.getKey(), e.getValue());
+        }
+        getConfig().set("kills", null);
+        for (Map.Entry<UUID, Integer> e : kills.entrySet()) {
+            getConfig().set("kills." + e.getKey(), e.getValue());
+        }
+        getConfig().set("formunlocked", formUnlocked.stream().map(UUID::toString).toList());
+        getConfig().set("hudoff", hudOff.stream().map(UUID::toString).toList());
+        getConfig().set("archangelpick", null);
+        for (Map.Entry<UUID, String> e : archangelPick.entrySet()) {
+            getConfig().set("archangelpick." + e.getKey(), e.getValue());
         }
         saveConfig();
         soulsDirty = false;
@@ -1669,7 +1723,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     private void addSouls(Player p, int amount, Location from) {
         if (amount <= 0) return;
-        int total = souls.merge(p.getUniqueId(), amount, Integer::sum);
+        UUID id = p.getUniqueId();
+        int before = souls.getOrDefault(id, 0);
+        int total = Math.min(SOUL_LIMIT, before + amount);
+        int gained = total - before;
+        souls.put(id, total);
         soulsDirty = true;
 
         // A trail of souls flows from the kill into the killer
@@ -1683,8 +1741,17 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             }
         }
         p.playSound(p.getLocation(), Sound.PARTICLE_SOUL_ESCAPE, 0.8f, 1.2f);
-        p.sendActionBar(Component.text("+" + amount + " soul" + (amount == 1 ? "" : "s")
-                + "  (" + total + " total)", NamedTextColor.AQUA));
+        hudPause.put(id, System.currentTimeMillis() + 1500);
+        if (gained > 0) {
+            p.sendActionBar(Component.text("+" + gained + " soul" + (gained == 1 ? "" : "s")
+                    + "  (" + fmt(total) + " / " + fmt(SOUL_LIMIT) + ")", NamedTextColor.AQUA));
+        } else {
+            p.sendActionBar(Component.text("Soul limit reached", NamedTextColor.GOLD));
+        }
+        if (total >= SOUL_LIMIT && formUnlocked.add(id)) {
+            soulsDirty = true;
+            onFinalFormUnlocked(p);
+        }
     }
 
     // Kill a hostile mob and take its soul
@@ -1698,6 +1765,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (dead.getPersistentDataContainer().has(seraphKey, PersistentDataType.STRING)) return; // handled separately
         if (dead.getPersistentDataContainer().has(fallenKey, PersistentDataType.STRING)) return; // handled separately
         addSouls(killer, soulValue(dead.getType()), dead.getLocation());
+        addKill(killer);
     }
 
     private void handleSouls(CommandSender sender, String[] args) {
@@ -1711,6 +1779,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 if (sender instanceof Player p) enhanceRace(p);
                 else sender.sendMessage("Only players can enhance.");
             }
+            case "ascend" -> {
+                if (sender instanceof Player p) ascendCommand(p, args);
+                else sender.sendMessage("Only players can ascend.");
+            }
+            case "hud" -> {
+                if (sender instanceof Player p) toggleHud(p);
+                else sender.sendMessage("Only players have a display.");
+            }
             case "give", "reset" -> adminSouls(sender, sub, args);
             default -> sender.sendMessage(Component.text("Usage: /souls [info|enhance]", NamedTextColor.RED));
         }
@@ -1721,7 +1797,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         String race = raceKey(id);
         int level = enhanceLevels.getOrDefault(id, 0);
         p.sendMessage(Component.text("Souls: ", NamedTextColor.AQUA)
-                .append(Component.text(String.valueOf(souls.getOrDefault(id, 0)), NamedTextColor.WHITE)));
+                .append(Component.text(fmt(souls.getOrDefault(id, 0)) + " / " + fmt(SOUL_LIMIT), NamedTextColor.WHITE))
+                .append(Component.text("   Kills: ", NamedTextColor.RED))
+                .append(Component.text(fmt(kills.getOrDefault(id, 0)), NamedTextColor.WHITE)));
         p.sendMessage(Component.text("Race: " + raceName(race) + "   Enhancement: " + level + " / " + SOUL_MAX_LEVEL,
                 NamedTextColor.GRAY));
         if (level >= SOUL_MAX_LEVEL) {
@@ -1792,6 +1870,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         } else {
             souls.remove(id);
             enhanceLevels.remove(id);
+            formUnlocked.remove(id);
+            archangelPick.remove(id);
             soulsDirty = true;
             clearPowerEffects(target);
             sender.sendMessage(Component.text("Reset " + target.getName() + "'s souls and enhancements.", NamedTextColor.GREEN));
@@ -1980,9 +2060,298 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             }
         }
         Player killer = dead.getKiller();
+        if (killer != null) addKill(killer);
         getServer().broadcast(Component.text("The Demon has fallen", NamedTextColor.DARK_RED)
                 .append(Component.text(killer != null ? " to " + killer.getName() : "", NamedTextColor.WHITE))
                 .append(Component.text("!", NamedTextColor.DARK_RED)));
+    }
+
+    // ---------------- HUD, kills and final forms ----------------
+
+    private String fmt(int n) {
+        return String.format("%,d", n);
+    }
+
+    private void addKill(Player p) {
+        kills.merge(p.getUniqueId(), 1, Integer::sum);
+        soulsDirty = true;
+    }
+
+    @EventHandler
+    public void onPlayerKill(PlayerDeathEvent event) {
+        Player killer = event.getEntity().getKiller();
+        if (killer != null && !killer.equals(event.getEntity())) addKill(killer);
+    }
+
+    private void toggleHud(Player p) {
+        UUID id = p.getUniqueId();
+        if (hudOff.remove(id)) {
+            p.sendMessage(Component.text("Soul display on.", NamedTextColor.AQUA));
+        } else {
+            hudOff.add(id);
+            p.sendMessage(Component.text("Soul display off.", NamedTextColor.GRAY));
+        }
+        soulsDirty = true;
+    }
+
+    // The line above the hotbar and XP bar: souls and kills
+    private void tickHud() {
+        long now = System.currentTimeMillis();
+        for (Player p : getServer().getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            if (hudOff.contains(id)) continue;
+            Long until = hudPause.get(id);
+            if (until != null && now < until) continue; // another message is showing
+            p.sendActionBar(buildHud(id));
+        }
+    }
+
+    private String formLabel(UUID id) {
+        if (!formUnlocked.contains(id)) return null;
+        String race = raceKey(id);
+        if (race.equals("ARCHANGEL") && !archangelPick.containsKey(id)) return "CHOOSE YOUR FORM: /souls ascend";
+        String form = currentForm(id);
+        if (form == null) return "FINAL FORM READY";
+        return switch (form) {
+            case "DEMON" -> "DEMON";
+            case "SERAPH" -> "SERAPH";
+            default -> "DEMON + SERAPH";
+        };
+    }
+
+    private Component buildHud(UUID id) {
+        int have = souls.getOrDefault(id, 0);
+        int filled = (int) Math.floor(have * 20.0 / SOUL_LIMIT);
+        Component hud = Component.text("✦ Souls ", NamedTextColor.AQUA)
+                .append(Component.text("|".repeat(filled), NamedTextColor.AQUA))
+                .append(Component.text("|".repeat(20 - filled), NamedTextColor.DARK_GRAY))
+                .append(Component.text(" " + fmt(have) + " / " + fmt(SOUL_LIMIT), NamedTextColor.WHITE))
+                .append(Component.text("    Kills ", NamedTextColor.RED))
+                .append(Component.text(fmt(kills.getOrDefault(id, 0)), NamedTextColor.WHITE));
+        String label = formLabel(id);
+        if (label != null) {
+            hud = hud.append(Component.text("    " + label, NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true));
+        }
+        return hud;
+    }
+
+    // Sins become Demons, Virtues become Seraphs, Fallen Angels become both, Archangels choose
+    private String currentForm(UUID id) {
+        if (!gamesActive || !formUnlocked.contains(id)) return null;
+        return switch (raceKey(id)) {
+            case "SIN" -> "DEMON";
+            case "VIRTUE" -> "SERAPH";
+            case "FALLEN_ANGEL" -> "BOTH";
+            case "ARCHANGEL" -> archangelPick.get(id);   // null until they choose
+            default -> null;
+        };
+    }
+
+    private void onFinalFormUnlocked(Player p) {
+        UUID id = p.getUniqueId();
+        String race = raceKey(id);
+        p.showTitle(Title.title(Component.text("FINAL FORM", NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true),
+                Component.text(fmt(SOUL_LIMIT) + " souls gathered", NamedTextColor.GRAY)));
+        p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 0.8f);
+        p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, p.getLocation().add(0, 1, 0), 80, 0.6, 1.0, 0.6, 0.1);
+
+        switch (race) {
+            case "ARCHANGEL" -> sendFormChoice(p);
+            case "SIN", "VIRTUE", "FALLEN_ANGEL" -> {
+                if (gamesActive) {
+                    playTransformation(p, currentForm(id));
+                } else {
+                    p.sendMessage(Component.text("Your final form awakens when the Games begin.", NamedTextColor.GRAY));
+                }
+            }
+            default -> p.sendMessage(Component.text("A human soul can't ascend on its own. Earn a role in the trials, and your "
+                    + "final form will be waiting.", NamedTextColor.GRAY));
+        }
+        if (!race.equals("HUMAN")) {
+            getServer().broadcast(Component.text("✦ ", NamedTextColor.GOLD)
+                    .append(Component.text(p.getName(), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text(" has gathered " + fmt(SOUL_LIMIT) + " souls and reached their final form!",
+                            NamedTextColor.GOLD)));
+        }
+    }
+
+    private void sendFormChoice(Player p) {
+        Component demon = Component.text("[DEMON]", NamedTextColor.DARK_RED).decoration(TextDecoration.BOLD, true)
+                .clickEvent(ClickEvent.runCommand("/souls ascend demon"));
+        Component seraph = Component.text("[SERAPH]", NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true)
+                .clickEvent(ClickEvent.runCommand("/souls ascend seraph"));
+        p.sendMessage(Component.text("Choose your final form: ", NamedTextColor.GOLD)
+                .append(demon).append(Component.text("  ")).append(seraph));
+    }
+
+    private void ascendCommand(Player p, String[] args) {
+        UUID id = p.getUniqueId();
+        if (!formUnlocked.contains(id)) {
+            p.sendMessage(Component.text("Gather " + fmt(SOUL_LIMIT) + " souls to unlock your final form. You have "
+                    + fmt(souls.getOrDefault(id, 0)) + ".", NamedTextColor.GRAY));
+            return;
+        }
+        String race = raceKey(id);
+        if (race.equals("ARCHANGEL")) {
+            if (archangelPick.containsKey(id)) {
+                p.sendMessage(Component.text("You already chose to become a "
+                        + archangelPick.get(id).toLowerCase() + ".", NamedTextColor.GRAY));
+                return;
+            }
+            if (args.length < 2) {
+                sendFormChoice(p);
+                return;
+            }
+            String pick = args[1].toLowerCase();
+            if (!pick.equals("demon") && !pick.equals("seraph")) {
+                sendFormChoice(p);
+                return;
+            }
+            archangelPick.put(id, pick.toUpperCase());
+            soulsDirty = true;
+            if (gamesActive) playTransformation(p, pick.toUpperCase());
+            else p.sendMessage(Component.text("Your final form awakens when the Games begin.", NamedTextColor.GRAY));
+            return;
+        }
+        String label = formLabel(id);
+        p.sendMessage(Component.text(label == null ? "Humans have no final form." : "Your final form: " + label
+                + (gamesActive ? "" : " (awakens when the Games begin)"), NamedTextColor.GOLD));
+    }
+
+    private void playTransformation(Player p, String form) {
+        String name = form.equals("DEMON") ? "A DEMON" : form.equals("SERAPH") ? "A SERAPH" : "DEMON AND SERAPH";
+        NamedTextColor color = form.equals("DEMON") ? NamedTextColor.DARK_RED
+                : form.equals("SERAPH") ? NamedTextColor.WHITE : NamedTextColor.LIGHT_PURPLE;
+        p.showTitle(Title.title(Component.text("YOU BECOME " + name, color).decoration(TextDecoration.BOLD, true),
+                Component.text("Your final form awakens", NamedTextColor.GRAY)));
+        World w = p.getWorld();
+        Location l = p.getLocation();
+        w.strikeLightningEffect(l);
+        if (!form.equals("SERAPH")) w.spawnParticle(Particle.FLAME, l.clone().add(0, 1, 0), 120, 0.8, 1.2, 0.8, 0.1);
+        if (!form.equals("DEMON")) w.spawnParticle(Particle.END_ROD, l.clone().add(0, 1, 0), 120, 0.8, 1.2, 0.8, 0.1);
+        w.playSound(l, Sound.ENTITY_WITHER_SPAWN, 1.5f, 0.8f);
+    }
+
+    // The permanent power-ups of a final form
+    private void applyFormEffects(Player p, String form) {
+        boolean demon = form.equals("DEMON") || form.equals("BOTH");
+        boolean seraph = form.equals("SERAPH") || form.equals("BOTH");
+        if (demon) {
+            applyCharityEffect(p, PotionEffectType.STRENGTH, 3);
+            applyCharityEffect(p, PotionEffectType.SPEED, 2);
+            applyCharityEffect(p, PotionEffectType.FIRE_RESISTANCE, 0);
+            applyCharityEffect(p, PotionEffectType.RESISTANCE, 1);
+            applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, 2);
+        }
+        if (seraph) {
+            applyCharityEffect(p, PotionEffectType.REGENERATION, 2);
+            applyCharityEffect(p, PotionEffectType.HEALTH_BOOST, 4);
+            applyCharityEffect(p, PotionEffectType.RESISTANCE, 1);
+            applyCharityEffect(p, PotionEffectType.SPEED, 1);
+        }
+    }
+
+    // Draws the forms around players, and runs their auras once a second
+    private void tickForms() {
+        formTick++;
+        for (Player p : getServer().getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            String form = currentForm(id);
+            if (form == null) continue;
+            boolean demon = form.equals("DEMON") || form.equals("BOTH");
+            boolean seraph = form.equals("SERAPH") || form.equals("BOTH");
+            if (!invisTasks.containsKey(id)) { // a vanished Fallen Angel stays hidden
+                if (seraph) drawSeraphForm(p, formTick);
+                if (demon) drawDemonForm(p, formTick);
+            }
+            if (formTick % 5 == 0) {
+                if (demon) demonAura(p);
+                if (seraph) seraphAura(p);
+            }
+        }
+    }
+
+    // A ring of hellfire that burns any mob that gets close
+    private void demonAura(Player p) {
+        Location c = p.getLocation();
+        for (Entity e : p.getNearbyEntities(5, 5, 5)) {
+            if (!(e instanceof LivingEntity le) || e instanceof Player || e instanceof ArmorStand || isMinion(e)) continue;
+            if (le.getLocation().distanceSquared(c) > 25) continue;
+            le.setFireTicks(60);
+            le.damage(2.0);
+        }
+    }
+
+    // A holy glow that mends nearby allies
+    private void seraphAura(Player p) {
+        Location c = p.getLocation();
+        for (Player other : p.getWorld().getPlayers()) {
+            if (other.equals(p) || other.isDead() || other.getGameMode() == GameMode.SPECTATOR) continue;
+            if (other.getLocation().distanceSquared(c) > 64) continue;
+            other.setHealth(Math.min(other.getMaxHealth(), other.getHealth() + 2.0));
+            other.getWorld().spawnParticle(Particle.HEART, other.getLocation().add(0, 2, 0), 2, 0.3, 0.2, 0.3, 0);
+        }
+    }
+
+    private void drawFormWings(Player p, int ticks, Particle.DustOptions feather, Particle.DustOptions iris,
+                               Particle.DustOptions pupil, double[][] pairs, boolean eyes) {
+        World w = p.getWorld();
+        Location base = p.getLocation().add(0, 1.2, 0);
+        double yaw = Math.toRadians(p.getLocation().getYaw());
+        double backX = Math.sin(yaw);
+        double backZ = -Math.cos(yaw);
+        double rightX = -Math.cos(yaw);
+        double rightZ = -Math.sin(yaw);
+        double flap = Math.sin(ticks * 0.6) * 8;
+
+        for (double[] pair : pairs) {
+            for (int side = -1; side <= 1; side += 2) {
+                for (int f = 0; f < 4; f++) {
+                    double ang = Math.toRadians(pair[1] + (pair[2] - pair[1]) * f / 3.0 + flap * pair[4]);
+                    double len = pair[3] * (0.7 + 0.3 * (1 - Math.abs(f - 1.5) / 1.5));
+                    for (int k = 0; k < 8; k++) {
+                        double s = 0.35 + 0.4 * k;
+                        if (s > len) break;
+                        double lat = 0.3 + s * Math.cos(ang);
+                        double up = pair[0] + s * Math.sin(ang);
+                        double back = 0.25 + s * 0.1;
+                        Location pt = base.clone().add(rightX * lat * side + backX * back, up, rightZ * lat * side + backZ * back);
+                        w.spawnParticle(Particle.DUST, pt, 1, 0.02, 0.02, 0.02, 0, feather);
+                        if (eyes && f == 1 && (k == 2 || k == 5)) {
+                            w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, iris);
+                            w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, pupil);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Wings covered in eyes, and a halo
+    private void drawSeraphForm(Player p, int ticks) {
+        Particle.DustOptions cream = new Particle.DustOptions(Color.fromRGB(228, 208, 172), 1.2f);
+        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(240, 205, 90), 1.3f);
+        Particle.DustOptions iris = new Particle.DustOptions(Color.fromRGB(120, 145, 125), 1.0f);
+        Particle.DustOptions pupil = new Particle.DustOptions(Color.fromRGB(35, 35, 35), 0.6f);
+        double[][] pairs = {{0.5, 40, 80, 2.2, 1}, {0.1, -5, 30, 3.0, 1}, {-0.3, -30, -65, 2.1, -1}};
+        drawFormWings(p, ticks, cream, iris, pupil, pairs, true);
+
+        Location halo = p.getLocation().add(0, 2.4, 0);
+        for (int i = 0; i < 16; i++) {
+            double a = 2 * Math.PI * i / 16;
+            p.getWorld().spawnParticle(Particle.DUST, halo.clone().add(Math.cos(a) * 0.5, 0, Math.sin(a) * 0.5), 1, 0, 0, 0, 0, gold);
+        }
+    }
+
+    // Blood-red wings, horns and a ring of fire
+    private void drawDemonForm(Player p, int ticks) {
+        Particle.DustOptions blood = new Particle.DustOptions(Color.fromRGB(120, 15, 15), 1.3f);
+        Particle.DustOptions none = new Particle.DustOptions(Color.fromRGB(0, 0, 0), 0.5f);
+        double[][] pairs = {{0.5, 25, 75, 3.2, 1}, {0.0, -15, 20, 2.8, 1}};
+        drawFormWings(p, ticks, blood, none, none, pairs, false);
+        drawHorns(p);
+        p.getWorld().spawnParticle(Particle.FLAME, p.getLocation().add(0, 0.2, 0), 3, 0.4, 0.1, 0.4, 0.01);
+        p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, p.getLocation().add(0, 1.0, 0), 2, 0.4, 0.6, 0.4, 0.01);
     }
 
     // ---------------- The Seraph ----------------
@@ -2284,6 +2653,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         loc.getWorld().playSound(loc, Sound.ENTITY_WITHER_DEATH, 2.0f, 1.4f);
 
         Player killer = dead.getKiller();
+        if (killer != null) addKill(killer);
         if (st != null && st.mode.equals("FIGHT") && killer != null) {
             giveOrDrop(killer, createPride());
             addSouls(killer, SERAPH_SOULS, loc);
@@ -2411,11 +2781,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final EquipmentSlot[] GEAR_SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST,
             EquipmentSlot.LEGS, EquipmentSlot.FEET, EquipmentSlot.HAND, EquipmentSlot.OFF_HAND};
 
-    // F = fly, Sprint + F = vanish, Shift + F = stun mobs
+    // F = vanish, Sprint + F = fly, Shift + F = stun mobs
     private void fallenAbility(Player p) {
         if (p.isSneaking()) fallenStun(p);
-        else if (p.isSprinting()) fallenInvisible(p);
-        else fallenFlight(p);
+        else if (p.isSprinting()) fallenFlight(p);
+        else fallenInvisible(p);
     }
 
     private long fallenCooldown(Player p, long base) {
@@ -2730,6 +3100,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         Player killer = dead.getKiller();
         if (killer != null) {
+            addKill(killer);
             addSouls(killer, FALLEN_SOULS_KILLER, loc);
             UUID kid = killer.getUniqueId();
             if (!"ARCHANGEL".equals(powers.get(kid))) {
@@ -3837,9 +4208,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("souls")) {
             if (args.length == 1) {
-                List<String> options = new ArrayList<>(List.of("info", "enhance"));
+                List<String> options = new ArrayList<>(List.of("info", "enhance", "ascend", "hud"));
                 if (sender.hasPermission("souls.admin")) options.addAll(List.of("give", "reset"));
                 options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            if (args.length == 2 && args[0].equalsIgnoreCase("ascend")) {
+                List<String> options = new ArrayList<>(List.of("demon", "seraph"));
+                options.removeIf(o -> !o.startsWith(args[1].toLowerCase()));
                 return options;
             }
             if (args.length == 2 && sender.hasPermission("souls.admin")
