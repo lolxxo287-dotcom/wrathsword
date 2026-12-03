@@ -43,6 +43,9 @@ import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import org.bukkit.HeightMap;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.Directional;
 import org.bukkit.boss.BarColor;
 import org.bukkit.boss.BarStyle;
 import org.bukkit.boss.BossBar;
@@ -152,6 +155,31 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int SERAPH_SPAWN_DELAY_TICKS = 100;    // it arrives 5 seconds after the 15th demon falls
     private static final int SERAPH_BLESSING_TICKS = 160;       // gift mode: stay near it for 8 seconds
     private static final int SERAPH_TIMEOUT_TICKS = 2400;       // it leaves after 2 minutes if ignored
+
+    // ---- Fallen Angel race ----
+    private static final int FALLEN_FLIGHT_TICKS = 600;               // fly for 30 seconds
+    private static final long FALLEN_FLIGHT_COOLDOWN_MS = 90000;
+    private static final int FALLEN_INVIS_TICKS = 800;                // invisible for 40 seconds
+    private static final long FALLEN_INVIS_COOLDOWN_MS = 120000;
+    private static final int FALLEN_STUN_TICKS = 120;                 // stunned mobs are frozen for 6 seconds
+    private static final double FALLEN_STUN_RADIUS = 15.0;
+    private static final long FALLEN_STUN_COOLDOWN_MS = 30000;
+
+    // ---- The Fallen Angel (boss) ----
+    private static final double FALLEN_HEALTH = 800.0;                // 400 hearts
+    private static final int FALLEN_SOULS_KILLER = 400;
+    private static final int FALLEN_SOULS_NEAR = 150;
+    private static final long FALLEN_RESPAWN_MS = 1_800_000;          // it returns to the tower after 30 minutes
+
+    // ---- The Citadel (structure at 0, 0) ----
+    private static final int CITADEL_HALF = 50;                       // 100 blocks wide: x and z from -50 to 49
+    private static final int CITADEL_WALL_HEIGHT = 30;                // 30 blocks tall (the tower rises higher)
+    private static final int CITADEL_LAYER_PERIOD = 8;                // each underground layer is 8 blocks tall
+    private static final int CITADEL_TRIAL_EVERY = 5;                 // a trial chamber on every 5th layer
+    private static final int CITADEL_COLUMNS_PER_TICK = 20;           // builds in slices so the server doesn't freeze
+    private static final int CITADEL_PLACEMENTS_PER_TICK = 2500;
+    private static final int TOWER_RADIUS = 10;
+    private static final int TOWER_HEIGHT = 60;                       // height of the boss arena above the courtyard
 
     // ---- Trials (/trial) ----
     private static final int TRIAL_HALF = 15;                   // chamber is 31x31
@@ -304,6 +332,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         final Set<Block> pedestal = new HashSet<>();
         Block vaultBlock;
         ItemDisplay display;
+        int height = TRIAL_HEIGHT;          // floor to ceiling
     }
 
     private final List<TrialSite> trials = new ArrayList<>();
@@ -330,6 +359,21 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Integer> demonKills = new HashMap<>();
     private final Map<UUID, SeraphState> seraphs = new HashMap<>();
     private final Set<UUID> seraphPending = new HashSet<>();
+
+    private record Placement(int x, int y, int z, Material material, BlockFace face) {}
+
+    private NamespacedKey fallenKey;
+    private LivingEntity fallenBoss;
+    private long fallenNextSpawn = 0;
+    private boolean citadelBuilt = false;
+    private boolean citadelBuilding = false;
+    private World citadelWorld;
+    private int citadelY0 = 0;
+    private int citadelLayers = 0;
+    private final Map<UUID, Long> fallenFlightCooldowns = new HashMap<>();
+    private final Map<UUID, Long> fallenInvisCooldowns = new HashMap<>();
+    private final Map<UUID, Long> fallenStunCooldowns = new HashMap<>();
+    private final Map<UUID, BukkitTask> invisTasks = new HashMap<>();
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -383,6 +427,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         trialKey = new NamespacedKey(this, "trial_display");
         demonKey = new NamespacedKey(this, "demon");
         seraphKey = new NamespacedKey(this, "seraph");
+        fallenKey = new NamespacedKey(this, "fallen_angel");
+        loadCitadel();
+        getServer().getScheduler().runTaskTimer(this, this::tickCitadel, 20L, 20L);
         loadSouls();
         getServer().getScheduler().runTaskTimer(this, () -> {
             if (soulsDirty) saveSouls();
@@ -415,6 +462,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         demonBars.forEach(BossBar::removeAll);
         demonBars.clear();
         new ArrayList<>(seraphs.keySet()).forEach(this::endSeraph);
+        new ArrayList<>(invisTasks.keySet()).forEach(this::endInvis);
+        if (fallenBoss != null && fallenBoss.isValid()) fallenBoss.remove();
     }
 
     private ItemStack createWrath() {
@@ -631,6 +680,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         pillarCooldowns.remove(id);        // Temperance pillars
         wingCooldowns.remove(id);          // Virtue wings
         hornCooldowns.remove(id);          // Sin horns
+        fallenFlightCooldowns.remove(id);  // Fallen Angel flight
+        fallenInvisCooldowns.remove(id);   // Fallen Angel invisibility
+        fallenStunCooldowns.remove(id);    // Fallen Angel stun
         gluttonyBeamCooldowns.remove(id);  // Gluttony beam
         gluttonyDisarmCooldowns.remove(id); // Gluttony disarm
     }
@@ -690,6 +742,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (cmd.getName().equalsIgnoreCase("souls")) {
             handleSouls(sender, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("structure")) {
+            handleStructure(sender, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("fallenangel")) {
+            handleFallenAngel(sender, args);
             return true;
         }
         if (cmd.getName().equalsIgnoreCase("seraph")) {
@@ -937,6 +997,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         endHorns(id);
         endSeraph(id);
         seraphPending.remove(id);
+        endInvis(id);
+        fallenFlightCooldowns.remove(id);
+        fallenInvisCooldowns.remove(id);
+        fallenStunCooldowns.remove(id);
         wingCooldowns.remove(id);
         hornCooldowns.remove(id);
         fireballCooldowns.remove(id);
@@ -1196,6 +1260,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         for (Player p : getServer().getOnlinePlayers()) {
             endWings(p.getUniqueId());
             endHorns(p.getUniqueId());
+            endInvis(p.getUniqueId());
             clearPowerEffects(p);
         }
         powerActive.clear();
@@ -1214,6 +1279,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             case "ARCHANGEL" -> {
                 name = Component.text("ARCHANGEL", NamedTextColor.LIGHT_PURPLE);
                 hint = "Both powers. F grows wings, Shift + F grows horns.";
+            }
+            case "FALLEN_ANGEL" -> {
+                name = Component.text("FALLEN ANGEL", NamedTextColor.DARK_PURPLE);
+                hint = "F: fly 30s. Sprint + F: vanish 40s. Shift + F: stun mobs.";
             }
             default -> {
                 name = Component.text("VIRTUES", NamedTextColor.WHITE);
@@ -1332,6 +1401,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 if (p.isSneaking()) hornPower(p);
                 else wingPower(p);
             }
+            case "FALLEN_ANGEL" -> fallenAbility(p);
             default -> { }
         }
     }
@@ -1450,13 +1520,16 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     // Feathered wings behind the player (particles, so everyone sees them)
     private void drawWings(Player p) {
+        drawWings(p, new Particle.DustOptions(Color.WHITE, 1.1f));
+    }
+
+    private void drawWings(Player p, Particle.DustOptions white) {
         Location base = p.getLocation();
         double yaw = Math.toRadians(base.getYaw());
         double backX = Math.sin(yaw);
         double backZ = -Math.cos(yaw);
         double rightX = -Math.cos(yaw);
         double rightZ = -Math.sin(yaw);
-        Particle.DustOptions white = new Particle.DustOptions(Color.WHITE, 1.1f);
         double[] angles = {-25, 0, 25, 50, 70};
         double[] lengths = {1.3, 1.6, 1.8, 1.6, 1.2};
 
@@ -1551,6 +1624,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             case "SIN" -> "Sin";
             case "VIRTUE" -> "Virtue";
             case "ARCHANGEL" -> "Archangel";
+            case "FALLEN_ANGEL" -> "Fallen Angel";
             default -> "Human";
         };
     }
@@ -1570,6 +1644,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     private String enhanceBonus(String race, int level) {
         int i = level - 1;
+        if (race.equals("FALLEN_ANGEL")) {
+            return "Flight and invisibility last 5s longer, stun lasts 1s longer, abilities recharge 5s faster";
+        }
         if (race.equals("HUMAN")) return HUMAN_BONUS[i];
         List<String> parts = new ArrayList<>();
         if (race.equals("SIN") || race.equals("ARCHANGEL")) parts.add(SIN_BONUS[i]);
@@ -1619,6 +1696,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (dead.getPersistentDataContainer().has(minionKey, PersistentDataType.STRING)) return; // your own summons
         if ("boss".equals(dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING))) return; // handled below
         if (dead.getPersistentDataContainer().has(seraphKey, PersistentDataType.STRING)) return; // handled separately
+        if (dead.getPersistentDataContainer().has(fallenKey, PersistentDataType.STRING)) return; // handled separately
         addSouls(killer, soulValue(dead.getType()), dead.getLocation());
     }
 
@@ -2254,6 +2332,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     // Draws the Seraph: three pairs of feathered wings covered in eyes, a central eye, and a halo
     private void drawSeraph(LivingEntity seraph, int ticks) {
+        drawAngel(seraph, ticks, false);
+    }
+
+    // Draws a winged being: bright and holy, or (fallen) dark, ragged and burning
+    private void drawAngel(LivingEntity seraph, int ticks, boolean fallen) {
         World w = seraph.getWorld();
         Location base = seraph.getLocation().add(0, 2.0, 0);
         double yaw = Math.toRadians(seraph.getLocation().getYaw());
@@ -2262,14 +2345,19 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         double rx = -Math.cos(yaw);
         double rz = -Math.sin(yaw);
 
-        Particle.DustOptions cream = new Particle.DustOptions(Color.fromRGB(228, 208, 172), 1.4f);
-        Particle.DustOptions gold = new Particle.DustOptions(Color.fromRGB(240, 205, 90), 1.5f);
-        Particle.DustOptions white = new Particle.DustOptions(Color.fromRGB(245, 240, 225), 1.2f);
-        Particle.DustOptions iris = new Particle.DustOptions(Color.fromRGB(120, 145, 125), 1.1f);
+        Particle.DustOptions cream = fallen ? new Particle.DustOptions(Color.fromRGB(28, 24, 38), 1.5f)
+                : new Particle.DustOptions(Color.fromRGB(228, 208, 172), 1.4f);
+        Particle.DustOptions gold = fallen ? new Particle.DustOptions(Color.fromRGB(150, 115, 40), 1.3f)
+                : new Particle.DustOptions(Color.fromRGB(240, 205, 90), 1.5f);
+        Particle.DustOptions white = fallen ? new Particle.DustOptions(Color.fromRGB(150, 140, 160), 1.2f)
+                : new Particle.DustOptions(Color.fromRGB(245, 240, 225), 1.2f);
+        Particle.DustOptions iris = fallen ? new Particle.DustOptions(Color.fromRGB(210, 30, 30), 1.3f)
+                : new Particle.DustOptions(Color.fromRGB(120, 145, 125), 1.1f);
         Particle.DustOptions pupil = new Particle.DustOptions(Color.fromRGB(35, 35, 35), 0.7f);
 
         // Halo
         for (int i = 0; i < 20; i++) {
+            if (fallen && i >= 13 && i <= 17) continue; // a broken halo
             double a = 2 * Math.PI * i / 20;
             w.spawnParticle(Particle.DUST, base.clone().add(Math.cos(a), 2.7, Math.sin(a)), 1, 0, 0, 0, 0, gold);
         }
@@ -2284,6 +2372,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         w.spawnParticle(Particle.DUST, eye, 3, 0.15, 0.1, 0.15, 0, iris);
         w.spawnParticle(Particle.DUST, eye.clone().add(fx * 0.1, 0, fz * 0.1), 1, 0, 0, 0, 0, pupil);
+        if (fallen) w.spawnParticle(Particle.SOUL_FIRE_FLAME, base, 6, 1.5, 1.5, 1.5, 0.02);
 
         // Wings: {root height, start angle, end angle, length, flap direction}
         double flap = Math.sin(ticks * 0.15) * 10;
@@ -2304,7 +2393,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                         double up = pair[0] + s * Math.sin(ang);
                         double back = 0.2 + s * 0.12;
                         Location pt = base.clone().add(rx * lat * side - fx * back, up, rz * lat * side - fz * back);
-                        w.spawnParticle(Particle.DUST, pt, 1, 0.03, 0.03, 0.03, 0, cream);
+                        if (!fallen || java.util.concurrent.ThreadLocalRandom.current().nextInt(4) != 0) { // fallen wings are tattered
+                            w.spawnParticle(Particle.DUST, pt, 1, 0.03, 0.03, 0.03, 0, cream);
+                        }
                         if (f == 2 && (k == 2 || k == 5 || k == 8)) { // an eye on the wing
                             w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, iris);
                             w.spawnParticle(Particle.DUST, pt, 1, 0, 0, 0, 0, pupil);
@@ -2313,6 +2404,790 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 }
             }
         }
+    }
+
+    // ---------------- Fallen Angel race ----------------
+
+    private static final EquipmentSlot[] GEAR_SLOTS = {EquipmentSlot.HEAD, EquipmentSlot.CHEST,
+            EquipmentSlot.LEGS, EquipmentSlot.FEET, EquipmentSlot.HAND, EquipmentSlot.OFF_HAND};
+
+    // F = fly, Sprint + F = vanish, Shift + F = stun mobs
+    private void fallenAbility(Player p) {
+        if (p.isSneaking()) fallenStun(p);
+        else if (p.isSprinting()) fallenInvisible(p);
+        else fallenFlight(p);
+    }
+
+    private long fallenCooldown(Player p, long base) {
+        return Math.max(15000L, base - 5000L * enhanceLevel(p));
+    }
+
+    private void fallenFlight(Player p) {
+        UUID id = p.getUniqueId();
+        if (wingTasks.containsKey(id)) {
+            endWings(id); // press again to land early
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long cd = fallenCooldown(p, FALLEN_FLIGHT_COOLDOWN_MS);
+        Long last = fallenFlightCooldowns.get(id);
+        if (last != null && now - last < cd) {
+            sendCooldown(p, "Flight", cd - (now - last));
+            return;
+        }
+        fallenFlightCooldowns.put(id, now);
+        int duration = FALLEN_FLIGHT_TICKS + 100 * enhanceLevel(p);
+
+        wingHadFlight.put(id, p.getAllowFlight());
+        p.setAllowFlight(true);
+        p.setFlying(true);
+        p.setVelocity(p.getVelocity().setY(0.5));
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_ENDER_DRAGON_FLAP, 1.0f, 0.6f);
+        Particle.DustOptions dark = new Particle.DustOptions(Color.fromRGB(25, 20, 35), 1.3f);
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || p.isDead() || ticks >= duration) {
+                    endWings(id);
+                    return;
+                }
+                drawWings(p, dark);
+                p.getWorld().spawnParticle(Particle.SOUL_FIRE_FLAME, p.getLocation().add(0, 1, 0), 2, 0.4, 0.5, 0.4, 0.01);
+                ticks += 2;
+            }
+        }.runTaskTimer(this, 0L, 2L);
+        wingTasks.put(id, task);
+    }
+
+    private void fallenInvisible(Player p) {
+        UUID id = p.getUniqueId();
+        if (invisTasks.containsKey(id)) {
+            endInvis(id); // press again to reappear
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long cd = fallenCooldown(p, FALLEN_INVIS_COOLDOWN_MS);
+        Long last = fallenInvisCooldowns.get(id);
+        if (last != null && now - last < cd) {
+            sendCooldown(p, "Vanish", cd - (now - last));
+            return;
+        }
+        fallenInvisCooldowns.put(id, now);
+        int duration = FALLEN_INVIS_TICKS + 100 * enhanceLevel(p);
+
+        p.addPotionEffect(new PotionEffect(PotionEffectType.INVISIBILITY, duration, 0, false, false));
+        p.getWorld().spawnParticle(Particle.POOF, p.getLocation().add(0, 1, 0), 30, 0.4, 0.8, 0.4, 0.02);
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, 1.0f, 0.6f);
+        p.sendActionBar(Component.text("You vanish.", NamedTextColor.DARK_PURPLE));
+        hideEquipment(p);
+
+        BukkitTask task = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || p.isDead() || ticks >= duration) {
+                    endInvis(id);
+                    return;
+                }
+                hideEquipment(p); // keeps armor and held items hidden too
+                ticks += 10;
+            }
+        }.runTaskTimer(this, 10L, 10L);
+        invisTasks.put(id, task);
+    }
+
+    private void endInvis(UUID id) {
+        BukkitTask task = invisTasks.remove(id);
+        if (task == null) return;
+        task.cancel();
+        Player p = getServer().getPlayer(id);
+        if (p == null) return;
+        p.removePotionEffect(PotionEffectType.INVISIBILITY);
+        restoreEquipment(p);
+        p.sendActionBar(Component.text("You reappear.", NamedTextColor.GRAY));
+    }
+
+    // Tells nearby players this player is wearing and holding nothing
+    private void hideEquipment(Player target) {
+        ItemStack air = new ItemStack(Material.AIR);
+        for (Player viewer : target.getWorld().getPlayers()) {
+            if (viewer.equals(target) || viewer.getLocation().distanceSquared(target.getLocation()) > 80 * 80) continue;
+            for (EquipmentSlot slot : GEAR_SLOTS) {
+                viewer.sendEquipmentChange(target, slot, air);
+            }
+        }
+    }
+
+    private void restoreEquipment(Player target) {
+        for (Player viewer : target.getWorld().getPlayers()) {
+            if (viewer.equals(target)) continue;
+            for (EquipmentSlot slot : GEAR_SLOTS) {
+                ItemStack real = target.getInventory().getItem(slot);
+                viewer.sendEquipmentChange(target, slot, real == null ? new ItemStack(Material.AIR) : real);
+            }
+        }
+    }
+
+    private void fallenStun(Player p) {
+        UUID id = p.getUniqueId();
+        long now = System.currentTimeMillis();
+        long cd = FALLEN_STUN_COOLDOWN_MS;
+        Long last = fallenStunCooldowns.get(id);
+        if (last != null && now - last < cd) {
+            sendCooldown(p, "Stun", cd - (now - last));
+            return;
+        }
+        fallenStunCooldowns.put(id, now);
+        int ticks = FALLEN_STUN_TICKS + 20 * enhanceLevel(p);
+
+        Location c = p.getLocation();
+        double r = FALLEN_STUN_RADIUS;
+        int stunned = 0;
+        for (Entity e : p.getNearbyEntities(r, r, r)) {
+            if (!(e instanceof LivingEntity target) || e instanceof Player || e instanceof ArmorStand || isMinion(e)) continue;
+            if (target.getLocation().distanceSquared(c) > r * r) continue;
+            target.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS, ticks, 255, false, true));
+            if (target.hasAI()) {
+                target.setAI(false);
+                getServer().getScheduler().runTaskLater(this, () -> {
+                    if (target.isValid()) target.setAI(true);
+                }, ticks);
+            }
+            target.getWorld().spawnParticle(Particle.SOUL, target.getLocation().add(0, 1, 0), 15, 0.4, 0.6, 0.4, 0.02);
+            stunned++;
+        }
+        Particle.DustOptions purple = new Particle.DustOptions(Color.fromRGB(90, 30, 140), 1.5f);
+        for (int i = 0; i < 48; i++) {
+            double a = 2 * Math.PI * i / 48;
+            c.getWorld().spawnParticle(Particle.DUST, c.clone().add(Math.cos(a) * r, 0.3, Math.sin(a) * r), 1, 0, 0, 0, 0, purple);
+        }
+        c.getWorld().playSound(c, Sound.ENTITY_WITHER_AMBIENT, 1.2f, 0.5f);
+        p.sendActionBar(Component.text("Stunned " + stunned + " mob" + (stunned == 1 ? "" : "s"), NamedTextColor.DARK_PURPLE));
+    }
+
+    // ---------------- The Fallen Angel (boss) ----------------
+
+    private boolean fallenAlive() {
+        return fallenBoss != null && fallenBoss.isValid() && !fallenBoss.isDead();
+    }
+
+    private Entity spawnFallenAngel(Location loc) {
+        if (fallenAlive()) return null;
+        World w = loc.getWorld();
+        Entity e = w.spawnEntity(loc, EntityType.GHAST); // an invisible body; the wings and halo are particles
+        if (!(e instanceof LivingEntity boss)) {
+            e.remove();
+            return null;
+        }
+        boss.customName(Component.text("Fallen Angel", NamedTextColor.DARK_PURPLE).decoration(TextDecoration.BOLD, true));
+        boss.setCustomNameVisible(true);
+        boss.setInvisible(true);
+        boss.setSilent(true);
+        boss.setGravity(false);
+        boss.setRemoveWhenFarAway(false);
+        boss.setPersistent(false);
+        boss.setMaxHealth(FALLEN_HEALTH);
+        boss.setHealth(FALLEN_HEALTH);
+        boss.getPersistentDataContainer().set(fallenKey, PersistentDataType.STRING, "boss");
+        fallenBoss = boss;
+
+        w.strikeLightningEffect(loc);
+        w.playSound(loc, Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.5f);
+        Title title = Title.title(Component.text("THE FALLEN ANGEL", NamedTextColor.DARK_PURPLE)
+                .decoration(TextDecoration.BOLD, true), Component.text("It remembers heaven.", NamedTextColor.GRAY));
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 100 * 100) p.showTitle(title);
+        }
+
+        BossBar bar = getServer().createBossBar("The Fallen Angel", BarColor.PURPLE, BarStyle.SEGMENTED_10);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+            boolean phaseTwo = false;
+
+            @Override
+            public void run() {
+                if (!boss.isValid() || boss.isDead()) {
+                    bar.removeAll();
+                    if (fallenBoss == boss) fallenBoss = null;
+                    cancel();
+                    return;
+                }
+                ticks += 4;
+                Location bl = boss.getLocation();
+                drawAngel(boss, ticks, true);
+
+                double max = boss.getMaxHealth();
+                bar.setProgress(Math.max(0.0, Math.min(1.0, boss.getHealth() / max)));
+                for (Player p : boss.getWorld().getPlayers()) {
+                    if (p.getLocation().distanceSquared(bl) <= 80 * 80) bar.addPlayer(p);
+                    else bar.removePlayer(p);
+                }
+                Player target = nearestPlayerTo(bl, 60);
+                if (boss instanceof Mob m && target != null && m.getTarget() == null) m.setTarget(target);
+
+                if (!phaseTwo && boss.getHealth() <= max / 2) {
+                    phaseTwo = true;
+                    Title t = Title.title(Component.text("THE FALLEN ANGEL FALLS FURTHER", NamedTextColor.DARK_PURPLE)
+                            .decoration(TextDecoration.BOLD, true), Component.text("Its servants rise", NamedTextColor.GRAY));
+                    for (Player p : boss.getWorld().getPlayers()) {
+                        if (p.getLocation().distanceSquared(bl) <= 80 * 80) p.showTitle(t);
+                    }
+                    demonMinions(boss, null);
+                }
+                if (ticks % (phaseTwo ? 90 : 140) == 0) fallenHellfire(boss, phaseTwo ? 4 : 2);
+                if (ticks % 200 == 0) fallenDrain(boss);
+                if (ticks % 240 == 0) seraphGust(boss);
+            }
+        }.runTaskTimer(this, 4L, 4L);
+
+        return boss;
+    }
+
+    // Marks spots under players with red circles, then burns them
+    private void fallenHellfire(LivingEntity boss, int strikes) {
+        World w = boss.getWorld();
+        List<Player> targets = new ArrayList<>();
+        for (Player p : w.getPlayers()) {
+            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR || p.isDead()) continue;
+            if (p.getLocation().distanceSquared(boss.getLocation()) <= 50 * 50) targets.add(p);
+        }
+        if (targets.isEmpty()) return;
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        Particle.DustOptions red = new Particle.DustOptions(Color.fromRGB(200, 30, 20), 1.6f);
+        for (int i = 0; i < strikes; i++) {
+            Player t = targets.get(i % targets.size());
+            Location spot = t.getLocation().clone();
+            if (i >= targets.size()) spot.add(rnd.nextDouble(-5, 5), 0, rnd.nextDouble(-5, 5)); // near, not exactly on, them
+            final Location strike = spot;
+            new BukkitRunnable() {
+                int tick = 0;
+
+                @Override
+                public void run() {
+                    tick += 2;
+                    for (int k = 0; k < 24; k++) {
+                        double a = 2 * Math.PI * k / 24;
+                        w.spawnParticle(Particle.DUST, strike.clone().add(Math.cos(a) * 3, 0.2, Math.sin(a) * 3), 1, 0, 0, 0, 0, red);
+                    }
+                    if (tick >= 28) {
+                        w.spawnParticle(Particle.FLAME, strike.clone().add(0, 1, 0), 60, 1.2, 1.5, 1.2, 0.05);
+                        w.spawnParticle(Particle.LAVA, strike.clone().add(0, 1, 0), 20, 1.2, 1.0, 1.2, 0.0);
+                        w.playSound(strike, Sound.ENTITY_GENERIC_EXPLODE, 1.5f, 0.8f);
+                        for (Player p : w.getPlayers()) {
+                            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+                            double dx = p.getLocation().getX() - strike.getX();
+                            double dz = p.getLocation().getZ() - strike.getZ();
+                            if (dx * dx + dz * dz <= 9 && Math.abs(p.getLocation().getY() - strike.getY()) <= 4) {
+                                p.damage(12.0, boss);
+                                p.setFireTicks(100);
+                            }
+                        }
+                        cancel();
+                    }
+                }
+            }.runTaskTimer(this, 0L, 2L);
+        }
+    }
+
+    // Drains the life of everyone close and heals itself
+    private void fallenDrain(LivingEntity boss) {
+        World w = boss.getWorld();
+        Location from = boss.getLocation().add(0, 2, 0);
+        for (Player p : w.getPlayers()) {
+            if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+            if (p.getLocation().distanceSquared(from) > 15 * 15) continue;
+            p.damage(6.0, boss);
+            boss.setHealth(Math.min(boss.getMaxHealth(), boss.getHealth() + 8.0));
+            Vector step = from.toVector().subtract(p.getLocation().add(0, 1, 0).toVector());
+            for (int i = 0; i <= 10; i++) {
+                w.spawnParticle(Particle.SOUL, p.getLocation().add(0, 1, 0).add(step.clone().multiply(i / 10.0)), 1, 0.05, 0.05, 0.05, 0.01);
+            }
+        }
+        w.playSound(from, Sound.ENTITY_WITHER_AMBIENT, 1.5f, 0.5f);
+    }
+
+    @EventHandler
+    public void onFallenDeath(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        if (!dead.getPersistentDataContainer().has(fallenKey, PersistentDataType.STRING)) return;
+        event.getDrops().clear();
+        event.setDroppedExp(0);
+        fallenNextSpawn = System.currentTimeMillis() + FALLEN_RESPAWN_MS;
+
+        Location loc = dead.getLocation();
+        World w = loc.getWorld();
+        w.strikeLightningEffect(loc);
+        w.spawnParticle(Particle.SOUL_FIRE_FLAME, loc.clone().add(0, 2, 0), 150, 2.0, 2.0, 2.0, 0.1);
+        w.playSound(loc, Sound.ENTITY_WITHER_DEATH, 2.0f, 0.5f);
+
+        for (Player p : w.getPlayers()) {
+            if (p.getLocation().distanceSquared(loc) <= 80 * 80) addSouls(p, FALLEN_SOULS_NEAR, loc);
+        }
+        Player killer = dead.getKiller();
+        if (killer != null) {
+            addSouls(killer, FALLEN_SOULS_KILLER, loc);
+            UUID kid = killer.getUniqueId();
+            if (!"ARCHANGEL".equals(powers.get(kid))) {
+                endWings(kid);
+                endHorns(kid);
+                powers.put(kid, "FALLEN_ANGEL");
+                saveGames();
+                announcePower(killer, "FALLEN_ANGEL");
+            }
+            getServer().broadcast(Component.text("✦ ", NamedTextColor.GOLD)
+                    .append(Component.text(killer.getName(), NamedTextColor.WHITE).decoration(TextDecoration.BOLD, true))
+                    .append(Component.text(" slew the Fallen Angel and became one.", NamedTextColor.DARK_PURPLE)));
+        } else {
+            getServer().broadcast(Component.text("The Fallen Angel has been destroyed.", NamedTextColor.DARK_PURPLE));
+        }
+    }
+
+    private void handleFallenAngel(CommandSender sender, String[] args) {
+        if (args.length == 0) {
+            sender.sendMessage(Component.text("Usage: /fallenangel <summon|give|remove> [player]", NamedTextColor.RED));
+            return;
+        }
+        switch (args[0].toLowerCase()) {
+            case "summon" -> {
+                if (!(sender instanceof Player p)) {
+                    sender.sendMessage("Only players can summon it where they stand.");
+                    return;
+                }
+                if (fallenAlive()) {
+                    sender.sendMessage(Component.text("The Fallen Angel is already out there.", NamedTextColor.RED));
+                    return;
+                }
+                Vector ahead = p.getLocation().getDirection().setY(0);
+                if (ahead.lengthSquared() < 0.001) ahead = new Vector(0, 0, 1);
+                Location spot = p.getLocation().add(ahead.normalize().multiply(10)).add(0, 4, 0);
+                spawnFallenAngel(spot);
+                sender.sendMessage(Component.text("You summoned the Fallen Angel.", NamedTextColor.DARK_PURPLE));
+            }
+            case "give", "remove" -> {
+                if (args.length < 2) {
+                    sender.sendMessage(Component.text("Usage: /fallenangel " + args[0].toLowerCase() + " <player>", NamedTextColor.RED));
+                    return;
+                }
+                Player target = getServer().getPlayerExact(args[1]);
+                if (target == null) {
+                    sender.sendMessage(Component.text("Player not found: " + args[1], NamedTextColor.RED));
+                    return;
+                }
+                UUID id = target.getUniqueId();
+                endWings(id);
+                endHorns(id);
+                if (args[0].equalsIgnoreCase("give")) {
+                    powers.put(id, "FALLEN_ANGEL");
+                    saveGames();
+                    announcePower(target, "FALLEN_ANGEL");
+                    sender.sendMessage(Component.text(target.getName() + " is now a Fallen Angel.", NamedTextColor.GREEN));
+                } else {
+                    endInvis(id);
+                    powers.remove(id);
+                    saveGames();
+                    clearPowerEffects(target);
+                    sender.sendMessage(Component.text("Removed " + target.getName() + "'s Fallen Angel race.", NamedTextColor.GREEN));
+                }
+            }
+            default -> sender.sendMessage(Component.text("Usage: /fallenangel <summon|give|remove> [player]", NamedTextColor.RED));
+        }
+    }
+
+    // ---------------- The Citadel of the Fallen ----------------
+
+    private void saveCitadel() {
+        getConfig().set("citadel.built", citadelBuilt);
+        getConfig().set("citadel.world", citadelWorld == null ? null : citadelWorld.getName());
+        getConfig().set("citadel.y0", citadelY0);
+        getConfig().set("citadel.layers", citadelLayers);
+        saveConfig();
+    }
+
+    private void loadCitadel() {
+        citadelBuilt = getConfig().getBoolean("citadel.built", false);
+        String worldName = getConfig().getString("citadel.world");
+        citadelWorld = worldName == null ? null : getServer().getWorld(worldName);
+        citadelY0 = getConfig().getInt("citadel.y0", 0);
+        citadelLayers = getConfig().getInt("citadel.layers", 0);
+        if (citadelWorld == null) citadelBuilt = false;
+    }
+
+    // The Fallen Angel wakes when someone climbs to the top of the tower
+    private void tickCitadel() {
+        if (!citadelBuilt || citadelWorld == null || fallenAlive()) return;
+        if (System.currentTimeMillis() < fallenNextSpawn || !citadelWorld.isChunkLoaded(0, 0)) return;
+        double altarY = citadelY0 + TOWER_HEIGHT + 1;
+        for (Player p : citadelWorld.getPlayers()) {
+            if (p.isDead() || p.getGameMode() == GameMode.SPECTATOR) continue;
+            double dx = p.getLocation().getX() - 0.5;
+            double dz = p.getLocation().getZ() - 0.5;
+            if (dx * dx + dz * dz <= 100 && Math.abs(p.getLocation().getY() - altarY) <= 8) {
+                spawnFallenAngel(new Location(citadelWorld, 0.5, altarY + 6, 0.5));
+                return;
+            }
+        }
+    }
+
+    private void handleStructure(CommandSender sender, String[] args) {
+        if (!sender.hasPermission("structure.build")) {
+            sender.sendMessage(Component.text("You can't use that.", NamedTextColor.RED));
+            return;
+        }
+        String sub = args.length == 0 ? "info" : args[0].toLowerCase();
+        switch (sub) {
+            case "build" -> startCitadel(sender, args.length >= 2 && args[1].equalsIgnoreCase("confirm"));
+            case "tp" -> {
+                if (!(sender instanceof Player p)) {
+                    sender.sendMessage("Only players can teleport.");
+                } else if (!citadelBuilt) {
+                    sender.sendMessage(Component.text("The Citadel hasn't been built yet.", NamedTextColor.RED));
+                } else {
+                    p.teleport(new Location(citadelWorld, 0.5, citadelY0 + 1, 30.5, 180f, 0f));
+                }
+            }
+            default -> {
+                if (!citadelBuilt) {
+                    sender.sendMessage(Component.text(citadelBuilding
+                            ? "The Citadel is being built..." : "The Citadel hasn't been built. Use /structure build.",
+                            NamedTextColor.GRAY));
+                } else {
+                    sender.sendMessage(Component.text("Citadel of the Fallen at x 0, z 0 in " + citadelWorld.getName()
+                            + ". Courtyard y " + citadelY0 + ", " + citadelLayers + " layers down, tower "
+                            + TOWER_HEIGHT + " blocks tall.", NamedTextColor.GOLD));
+                }
+            }
+        }
+    }
+
+    private void startCitadel(CommandSender sender, boolean confirmed) {
+        if (citadelBuilding) {
+            sender.sendMessage(Component.text("The Citadel is already being built.", NamedTextColor.RED));
+            return;
+        }
+        if (citadelBuilt) {
+            sender.sendMessage(Component.text("The Citadel already stands at 0, 0.", NamedTextColor.RED));
+            return;
+        }
+        if (trialBuilding) {
+            sender.sendMessage(Component.text("A trial is being built. Wait a moment.", NamedTextColor.RED));
+            return;
+        }
+        World w = sender instanceof Player p ? p.getWorld() : getServer().getWorlds().get(0);
+        if (w.getEnvironment() != World.Environment.NORMAL) {
+            sender.sendMessage(Component.text("Build it in the overworld.", NamedTextColor.RED));
+            return;
+        }
+        int y0 = w.getHighestBlockYAt(0, 0, HeightMap.MOTION_BLOCKING_NO_LEAVES);
+        int layers = (y0 - w.getMinHeight() - 5) / CITADEL_LAYER_PERIOD;
+        if (layers < 1 || y0 + TOWER_HEIGHT + 20 >= w.getMaxHeight()) {
+            sender.sendMessage(Component.text("There isn't enough vertical room at 0, 0.", NamedTextColor.RED));
+            return;
+        }
+        if (!confirmed) {
+            sender.sendMessage(Component.text("This replaces EVERYTHING in a 100x100 area at 0, 0 from y " + y0
+                    + " down toward bedrock (" + layers + " layers), and adds a 60-block tower. It can't be undone. "
+                    + "Type /structure build confirm to go ahead.", NamedTextColor.RED));
+            return;
+        }
+
+        citadelBuilding = true;
+        List<int[]> columns = new ArrayList<>();
+        for (int dx = -CITADEL_HALF; dx < CITADEL_HALF; dx++) {
+            for (int dz = -CITADEL_HALF; dz < CITADEL_HALF; dz++) columns.add(new int[]{dx, dz});
+        }
+        List<Integer> trialLayers = new ArrayList<>();
+        for (int i = CITADEL_TRIAL_EVERY; i <= layers; i += CITADEL_TRIAL_EVERY) trialLayers.add(i);
+
+        sender.sendMessage(Component.text("Building the Citadel: " + layers + " layers, " + trialLayers.size()
+                + " trials. This takes a few minutes; the server stays playable.", NamedTextColor.GOLD));
+
+        new BukkitRunnable() {
+            int phase = 0;
+            int index = 0;
+            int lastReport = 0;
+            List<Placement> queue = null;
+            int trialIdx = 0;
+
+            @Override
+            public void run() {
+                if (phase == 0) {                       // the courtyard, walls and every layer
+                    int end = Math.min(index + CITADEL_COLUMNS_PER_TICK, columns.size());
+                    for (; index < end; index++) {
+                        buildCitadelColumn(w, y0, layers, columns.get(index)[0], columns.get(index)[1]);
+                    }
+                    int pct = index * 100 / columns.size();
+                    if (pct >= lastReport + 25) {
+                        lastReport = pct;
+                        sender.sendMessage(Component.text("Citadel: " + pct + "%", NamedTextColor.GRAY));
+                    }
+                    if (index >= columns.size()) {
+                        queue = citadelPlacements(y0, layers);
+                        index = 0;
+                        phase = 1;
+                    }
+                } else if (phase == 1) {                // the tower, shaft, wings and halo
+                    int end = Math.min(index + CITADEL_PLACEMENTS_PER_TICK, queue.size());
+                    for (; index < end; index++) {
+                        applyPlacement(w, queue.get(index));
+                    }
+                    if (index >= queue.size()) phase = 2;
+                } else {                                // the trial chambers, one at a time
+                    if (trialBuilding) return;
+                    if (trialIdx < trialLayers.size()) {
+                        int layer = trialLayers.get(trialIdx++);
+                        int cy = y0 - CITADEL_LAYER_PERIOD * layer;
+                        String type = (layer / CITADEL_TRIAL_EVERY) % 2 == 1 ? "SIN" : "VIRTUE";
+                        startTrialBuild(sender, type, w, 0, cy, -25, null, CITADEL_LAYER_PERIOD - 1);
+                    } else {
+                        cancel();
+                        citadelBuilt = true;
+                        citadelBuilding = false;
+                        citadelWorld = w;
+                        citadelY0 = y0;
+                        citadelLayers = layers;
+                        fallenNextSpawn = 0;
+                        saveCitadel();
+                        getServer().broadcast(Component.text("The Citadel of the Fallen has risen at 0, 0.", NamedTextColor.DARK_PURPLE));
+                    }
+                }
+            }
+        }.runTaskTimer(this, 1L, 1L);
+    }
+
+    private void setBlock(World w, int x, int y, int z, Material m) {
+        Block b = w.getBlockAt(x, y, z);
+        if (b.getType() != m) b.setType(m, false);
+    }
+
+    private void applyPlacement(World w, Placement pl) {
+        Block b = w.getBlockAt(pl.x(), pl.y(), pl.z());
+        b.setType(pl.material(), false);
+        if (pl.face() != null && b.getBlockData() instanceof Directional d) {
+            d.setFacing(pl.face());
+            b.setBlockData(d, false);
+        }
+    }
+
+    private Material layerWall(int layer) {
+        if (layer <= 5) return Material.POLISHED_BLACKSTONE_BRICKS;
+        if (layer <= 10) return Material.DEEPSLATE_BRICKS;
+        return Material.OBSIDIAN;
+    }
+
+    private Material layerFloor(int layer, int dx, int dz) {
+        boolean alt = ((dx + dz) & 1) == 0;
+        if (layer <= 5) return alt ? Material.POLISHED_BLACKSTONE : Material.BLACKSTONE;
+        if (layer <= 10) return alt ? Material.DEEPSLATE_TILES : Material.POLISHED_DEEPSLATE;
+        return alt ? Material.OBSIDIAN : Material.BLACKSTONE;
+    }
+
+    private Material courtyardFloor(int dx, int dz) {
+        double d = Math.hypot(dx, dz);
+        if (Math.abs(d - 30) < 0.8 || Math.abs(d - 18) < 0.8) return Material.GILDED_BLACKSTONE;
+        if (Math.abs(dx) <= 2 || Math.abs(dz) <= 2) return Material.POLISHED_BLACKSTONE_BRICKS;
+        return ((dx + dz) & 1) == 0 ? Material.POLISHED_BLACKSTONE : Material.BLACKSTONE;
+    }
+
+    private Material stoneBand(int dx, int dz, int y) {
+        if (y % 6 == 0) return Material.CHISELED_POLISHED_BLACKSTONE;
+        if (((dx * 7 + dz * 13 + y * 3) & 15) == 0) return Material.CRACKED_POLISHED_BLACKSTONE_BRICKS;
+        return Material.POLISHED_BLACKSTONE_BRICKS;
+    }
+
+    // What belongs y blocks above the courtyard floor in this column: walls, gates, turrets, ruined pillars
+    private Material citadelAbove(int dx, int dz, int y) {
+        boolean ns = dz <= -CITADEL_HALF + 1 || dz >= CITADEL_HALF - 2;
+        boolean ew = dx <= -CITADEL_HALF + 1 || dx >= CITADEL_HALF - 2;
+        int tcx = dx < 0 ? -45 : 45;
+        int tcz = dz < 0 ? -45 : 45;
+        double cd = Math.hypot(dx - tcx, dz - tcz);
+        boolean turret = cd <= 5.0 && Math.abs(dx) >= 40 && Math.abs(dz) >= 40;
+        boolean crenel = ((dx + dz) & 1) == 0;
+        int h = CITADEL_WALL_HEIGHT;
+
+        if (turret) {
+            int th = h + 12;
+            if (cd > 3.5) {
+                if (y < th) return stoneBand(dx, dz, y);
+                return (y == th && crenel) ? stoneBand(dx, dz, y) : Material.AIR;
+            }
+            return Material.AIR;
+        }
+        if (ns || ew) {
+            int lateral = ns ? Math.abs(dx) : Math.abs(dz);
+            if (lateral <= 4 && y <= 12 - lateral) return Material.AIR;   // a gate arch in the middle of each side
+            if (y < h) return stoneBand(dx, dz, y);
+            return (y == h && crenel) ? stoneBand(dx, dz, y) : Material.AIR;
+        }
+        boolean avenue = (Math.floorMod(dx, 10) == 0 && Math.abs(dz) == 8)
+                || (Math.floorMod(dz, 10) == 0 && Math.abs(dx) == 8);
+        int far = Math.max(Math.abs(dx), Math.abs(dz));
+        if (avenue && far >= 20 && far < 45) {
+            int ph = 6 + ((dx * 31 + dz * 17) & 7);                       // some pillars are broken shorter
+            if (y <= ph) return stoneBand(dx, dz, y);
+            if (y == ph + 1 && ph >= 11) return Material.SOUL_LANTERN;
+        }
+        return Material.AIR;
+    }
+
+    private void buildCitadelColumn(World w, int y0, int layers, int dx, int dz) {
+        int x = dx;
+        int z = dz;
+        boolean wall = dx <= -CITADEL_HALF + 1 || dx >= CITADEL_HALF - 2 || dz <= -CITADEL_HALF + 1 || dz >= CITADEL_HALF - 2;
+        boolean shaftCenter = dx == 0 && dz == 0;
+        boolean shaftRing = Math.abs(dx) <= 1 && Math.abs(dz) <= 1 && !shaftCenter;
+
+        // The layers under the courtyard, one big hall after another, all the way down
+        for (int i = 1; i <= layers; i++) {
+            int f = y0 - CITADEL_LAYER_PERIOD * i;
+            int top = f + CITADEL_LAYER_PERIOD - 1;
+            Material solid = layerWall(i);
+            boolean trialLayer = i % CITADEL_TRIAL_EVERY == 0;
+
+            setBlock(w, x, f, z, (shaftCenter && i < layers) ? Material.AIR : layerFloor(i, dx, dz));
+
+            boolean inTrialArea = trialLayer && Math.abs(dx) <= 16 && dz >= -41 && dz <= -2;
+            boolean pillar = Math.floorMod(dx, 10) <= 1 && Math.floorMod(dz, 10) <= 1 && !wall && !shaftRing
+                    && !shaftCenter && Math.max(Math.abs(dx), Math.abs(dz)) > 3 && !inTrialArea;
+
+            for (int y = f + 1; y < top; y++) {
+                Material m;
+                if (wall) m = solid;
+                else if (shaftRing) m = (dx == 0 && dz == -1 && y <= f + 2) ? Material.AIR : solid; // a doorway onto each layer
+                else if (shaftCenter) m = Material.AIR;
+                else if (pillar) m = solid;
+                else m = Material.AIR;
+                setBlock(w, x, y, z, m);
+            }
+            boolean light = Math.floorMod(dx, 6) == 3 && Math.floorMod(dz, 6) == 3 && !wall && !pillar && !shaftRing;
+            setBlock(w, x, top, z, shaftCenter ? Material.AIR : (light ? Material.GLOWSTONE : solid));
+        }
+
+        // The courtyard floor, and everything above it
+        setBlock(w, x, y0, z, shaftCenter ? Material.AIR : courtyardFloor(dx, dz));
+        for (int y = 1; y <= CITADEL_WALL_HEIGHT + 13; y++) {
+            setBlock(w, x, y0 + y, z, citadelAbove(dx, dz, y));
+        }
+    }
+
+    // The tower, the kiosk over the shaft, the ladders, the altar, the broken wings and the shattered halo
+    private List<Placement> citadelPlacements(int y0, int layers) {
+        List<Placement> q = new ArrayList<>();
+        int R = TOWER_RADIUS;
+        int arena = y0 + TOWER_HEIGHT;
+
+        // A small kiosk over the shaft that leads down through every layer
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int y = 1; y <= 3; y++) {
+                    boolean center = dx == 0 && dz == 0;
+                    boolean door = dx == 0 && dz == -1 && y <= 2;
+                    q.add(new Placement(dx, y0 + y, dz, (center || door) ? Material.AIR : Material.POLISHED_BLACKSTONE_BRICKS, null));
+                }
+                q.add(new Placement(dx, y0 + 4, dz, Material.POLISHED_BLACKSTONE, null));
+            }
+        }
+        int bottom = y0 - CITADEL_LAYER_PERIOD * layers + 1;
+        for (int y = bottom; y <= y0 + 3; y++) {
+            q.add(new Placement(0, y, 0, Material.LADDER, BlockFace.NORTH));
+        }
+
+        // The tower: two-block walls, a floor every 12 blocks, slit windows, one door on the south side
+        for (int y = 1; y <= TOWER_HEIGHT + 3; y++) {
+            int yy = y0 + y;
+            boolean floorLevel = y % 12 == 0 && y < TOWER_HEIGHT;
+            for (int dx = -R; dx <= R; dx++) {
+                for (int dz = -R; dz <= R; dz++) {
+                    if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1 && y <= 4) continue; // the kiosk
+                    double d = Math.hypot(dx, dz);
+                    if (d > R) continue;
+                    Material m;
+                    if (d >= R - 2) {
+                        int band = y % 12;
+                        boolean slit = y < TOWER_HEIGHT && band >= 4 && band <= 6
+                                && ((Math.abs(dx) <= 1 && dz != 0) || (Math.abs(dz) <= 1 && dx < 0));
+                        boolean door = dz > 0 && Math.abs(dx) <= 1 && y <= 4;
+                        if (slit || door) m = Material.AIR;
+                        else if (y > TOWER_HEIGHT) m = ((dx + dz) & 1) == 0 ? stoneBand(dx, dz, y) : Material.AIR;
+                        else if (((dx * 5 + dz * 11 + y * 7) & 31) == 0) m = Material.CRYING_OBSIDIAN;
+                        else m = stoneBand(dx, dz, y);
+                    } else if (floorLevel) {
+                        m = (dx == 7 && dz == 0) ? Material.AIR : ((dx + dz) & 1) == 0 ? Material.POLISHED_BLACKSTONE : Material.GILDED_BLACKSTONE;
+                    } else {
+                        m = Material.AIR;
+                    }
+                    q.add(new Placement(dx, yy, dz, m, null));
+                }
+            }
+        }
+        // The arena at the top: the tower's roof and a wide ledge around it, with a broken parapet
+        for (int dx = -12; dx <= 12; dx++) {
+            for (int dz = -12; dz <= 12; dz++) {
+                double d = Math.hypot(dx, dz);
+                if (d > 12.2) continue;
+                q.add(new Placement(dx, arena, dz, (dx == 7 && dz == 0) ? Material.AIR : Material.DEEPSLATE_TILES, null));
+                if (d > 10.5) {
+                    int ph = (dx * 13 + dz * 7) & 3;
+                    for (int y = 1; y <= ph; y++) q.add(new Placement(dx, arena + y, dz, Material.POLISHED_BLACKSTONE_BRICKS, null));
+                }
+            }
+        }
+        // The ladder up the inside of the tower, and a soul campfire on each floor
+        for (int y = 1; y <= TOWER_HEIGHT + 2; y++) {
+            q.add(new Placement(7, y0 + y, 0, Material.LADDER, BlockFace.WEST));
+        }
+        for (int k = 0; k <= 4; k++) {
+            int fy = y0 + 12 * k + 1;
+            q.add(new Placement(4, fy, 4, Material.SOUL_CAMPFIRE, null));
+            q.add(new Placement(-4, fy, -4, Material.SOUL_CAMPFIRE, null));
+        }
+        // The altar where the Fallen Angel wakes
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) q.add(new Placement(dx, arena + 1, dz, Material.CRYING_OBSIDIAN, null));
+        }
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) q.add(new Placement(dx, arena + 2, dz, Material.OBSIDIAN, null));
+        }
+        q.add(new Placement(0, arena + 3, 0, Material.SOUL_SOIL, null));
+        q.add(new Placement(0, arena + 4, 0, Material.SOUL_FIRE, null));
+
+        // Two huge broken wings of black stone, spread across the tower's upper half
+        int[] lens = {20, 26, 30, 28, 22, 16};
+        for (int side = -1; side <= 1; side += 2) {
+            for (int k = 0; k < lens.length; k++) {
+                double ang = Math.toRadians(55 - k * 20);
+                for (int t = 0; t <= lens[k]; t++) {
+                    int px = side * (R + (int) Math.round(t * Math.cos(ang)));
+                    int py = y0 + 48 + (int) Math.round(t * Math.sin(ang));
+                    if (t > 3 && ((px * 31 + py * 17 + k * 7) & 15) < 3) continue; // broken, missing feathers
+                    Material m = t >= lens[k] - 2 ? Material.CRYING_OBSIDIAN
+                            : (t % 2 == 0 ? Material.POLISHED_BLACKSTONE : Material.POLISHED_BLACKSTONE_BRICKS);
+                    for (int pz = -1; pz <= 1; pz++) q.add(new Placement(px, py, pz, m, null));
+                    if (t > 2 && t % 4 == 0) {
+                        for (int b = 1; b <= 3; b++) q.add(new Placement(px, py - b, 0, Material.POLISHED_BLACKSTONE, null));
+                    }
+                }
+            }
+        }
+        // A shattered golden halo above the tower, with pieces falling from it
+        int haloY = arena + 9;
+        for (int i = 0; i < 72; i++) {
+            double a = Math.toRadians(i * 5.0);
+            boolean broken = i >= 20 && i <= 38;
+            int hx = (int) Math.round(Math.cos(a) * 9);
+            int hz = (int) Math.round(Math.sin(a) * 9);
+            if (!broken) {
+                q.add(new Placement(hx, haloY, hz, Material.GOLD_BLOCK, null));
+            } else if (i % 4 == 0) {
+                q.add(new Placement(hx, haloY - 3 - (i - 20) / 3, hz, Material.GOLD_BLOCK, null)); // a fallen shard
+            }
+        }
+        return q;
     }
 
     // ---------------- Trials ----------------
@@ -2491,6 +3366,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     }
 
     private void startTrialBuild(CommandSender sender, String type, World world, int cx, int cy, int cz, Player teleportAfter) {
+        startTrialBuild(sender, type, world, cx, cy, cz, teleportAfter, TRIAL_HEIGHT);
+    }
+
+    private void startTrialBuild(CommandSender sender, String type, World world, int cx, int cy, int cz, Player teleportAfter, int height) {
         if (trialBuilding) {
             sender.sendMessage(Component.text("A trial is already being built. Wait a moment.", NamedTextColor.RED));
             return;
@@ -2503,6 +3382,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         site.cx = cx;
         site.cy = cy;
         site.cz = cz;
+        site.height = height;
 
         List<int[]> columns = new ArrayList<>();
         for (int dx = -TRIAL_HALF; dx <= TRIAL_HALF; dx++) {
@@ -2567,7 +3447,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
         // Walls and open space
         boolean wall = Math.abs(dx) == TRIAL_HALF || Math.abs(dz) == TRIAL_HALF;
-        for (int y = cy + 1; y < cy + TRIAL_HEIGHT; y++) {
+        for (int y = cy + 1; y < cy + site.height; y++) {
             Block b = w.getBlockAt(x, y, z);
             if (!wall) {
                 b.setType(Material.AIR, false);
@@ -2585,7 +3465,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
 
         // Ceiling with lit copper bulbs
-        Block roof = w.getBlockAt(x, cy + TRIAL_HEIGHT, z);
+        Block roof = w.getBlockAt(x, cy + site.height, z);
         if (Math.floorMod(dx, 4) == 0 && Math.floorMod(dz, 4) == 0) setLitBulb(roof);
         else roof.setType(Material.TUFF_BRICKS, false);
     }
@@ -2608,7 +3488,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         // Four copper-and-tuff pillars
         int[][] spots = {{8, 8}, {8, -8}, {-8, 8}, {-8, -8}};
         for (int[] c : spots) {
-            for (int y = site.cy + 1; y < site.cy + TRIAL_HEIGHT; y++) {
+            for (int y = site.cy + 1; y < site.cy + site.height; y++) {
                 int h = y - site.cy;
                 w.getBlockAt(site.cx + c[0], y, site.cz + c[1])
                         .setType(h % 3 == 0 ? Material.WAXED_COPPER_BLOCK : Material.CHISELED_TUFF, false);
@@ -2927,6 +3807,24 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             String prefix = args[0].toLowerCase();
             options.removeIf(o -> !o.startsWith(prefix));
             return options;
+        }
+        if (cmd.getName().equalsIgnoreCase("structure")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("build", "info", "tp"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            if (args.length == 2 && args[0].equalsIgnoreCase("build")) return new ArrayList<>(List.of("confirm"));
+            return java.util.Collections.emptyList();
+        }
+        if (cmd.getName().equalsIgnoreCase("fallenangel")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("summon", "give", "remove"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            if (args.length == 2) return null; // player names
+            return java.util.Collections.emptyList();
         }
         if (cmd.getName().equalsIgnoreCase("seraph")) {
             if (args.length == 1) return null; // player names
