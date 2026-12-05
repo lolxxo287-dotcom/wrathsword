@@ -24,6 +24,7 @@ import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -160,6 +161,17 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int SERAPH_SPAWN_DELAY_TICKS = 100;    // it arrives 5 seconds after the 15th demon falls
     private static final int SERAPH_BLESSING_TICKS = 160;       // gift mode: stay near it for 8 seconds
     private static final int SERAPH_TIMEOUT_TICKS = 2400;       // it leaves after 2 minutes if ignored
+
+    // ---- Wrath tentacles ----
+    private static final int TENTACLE_COUNT = 5;
+    private static final double TENTACLE_RANGE = 12.0;               // how far from you they can grab
+    private static final int TENTACLE_DURATION_TICKS = 100;          // they last 5 seconds
+    private static final double TENTACLE_DAMAGE = 2.0;               // 1 heart every half second while held
+    private static final int TENTACLE_HIT_INTERVAL_TICKS = 10;
+    private static final long TENTACLE_COOLDOWN_MS = 20000;          // 20 seconds
+    private static final double GREAT_TENTACLE_RADIUS = 15.0;        // how far the smash wave travels
+    private static final double GREAT_TENTACLE_DAMAGE = 14.0;        // 14 HP = 7 hearts
+    private static final long GREAT_TENTACLE_COOLDOWN_MS = 500L * 60_000L;   // 500 minutes
 
     // ---- Fallen Angel race ----
     private static final int FALLEN_FLIGHT_TICKS = 600;               // fly for 30 seconds
@@ -388,6 +400,15 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Long> fallenInvisCooldowns = new HashMap<>();
     private final Map<UUID, Long> fallenStunCooldowns = new HashMap<>();
     private final Map<UUID, BukkitTask> invisTasks = new HashMap<>();
+    private final Map<UUID, Long> tentacleCooldowns = new HashMap<>();
+    private final Map<UUID, Long> greatTentacleCooldowns = new HashMap<>();
+
+    private static class Tentacle {
+        Location root;
+        LivingEntity target;
+        double phase;
+        int born = 0;
+    }
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
     private final Map<UUID, Integer> lookTicks = new HashMap<>();
@@ -487,13 +508,18 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createWrath() {
         ItemStack sword = new ItemStack(Material.NETHERITE_SWORD);
         ItemMeta meta = sword.getItemMeta();
+        applyItemModel(meta, "wrath");
         meta.displayName(Component.text("Wrath", NamedTextColor.DARK_RED)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
         meta.lore(java.util.List.of(
                 Component.text("Right-click: fire a beam of rage", NamedTextColor.RED)
                         .decoration(TextDecoration.ITALIC, false),
-                Component.text("Shift + right-click: summon a ring of wrath", NamedTextColor.RED)
+                Component.text("Shift + right-click: summon 5 grasping tentacles", NamedTextColor.RED)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("F: the Great Tentacle smashes the ground", NamedTextColor.RED)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Sprint + right-click: summon a ring of wrath", NamedTextColor.RED)
                         .decoration(TextDecoration.ITALIC, false)));
         meta.getPersistentDataContainer().set(wrathKey, PersistentDataType.BYTE, (byte) 1);
         sword.setItemMeta(meta);
@@ -503,6 +529,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createPatience() {
         ItemStack mace = new ItemStack(Material.MACE);
         ItemMeta meta = mace.getItemMeta();
+        applyItemModel(meta, "patience");
         meta.displayName(Component.text("Patience", NamedTextColor.AQUA)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -524,6 +551,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createDogsRod() {
         ItemStack rod = new ItemStack(Material.FISHING_ROD);
         ItemMeta meta = rod.getItemMeta();
+        applyItemModel(meta, "dogs");
         meta.displayName(Component.text("Dogs", NamedTextColor.GREEN)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -547,6 +575,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createPride() {
         ItemStack helmet = new ItemStack(Material.NETHERITE_HELMET);
         ItemMeta meta = helmet.getItemMeta();
+        applyItemModel(meta, "pride");
         meta.displayName(Component.text("Pride", NamedTextColor.LIGHT_PURPLE)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -570,6 +599,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createTemperance() {
         ItemStack scythe = new ItemStack(Material.NETHERITE_HOE);
         ItemMeta meta = scythe.getItemMeta();
+        applyItemModel(meta, "temperance");
         meta.displayName(Component.text("Temperance", NamedTextColor.BLUE)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -593,6 +623,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createGreed() {
         ItemStack crossbow = new ItemStack(Material.CROSSBOW);
         ItemMeta meta = crossbow.getItemMeta();
+        applyItemModel(meta, "greed");
         meta.displayName(Component.text("Greed", NamedTextColor.GOLD)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -614,6 +645,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createCharity() {
         ItemStack shield = new ItemStack(Material.SHIELD);
         ItemMeta meta = shield.getItemMeta();
+        applyItemModel(meta, "charity");
         meta.displayName(Component.text("Charity", NamedTextColor.WHITE)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -633,6 +665,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createGluttony() {
         ItemStack crossbow = new ItemStack(Material.CROSSBOW);
         ItemMeta meta = crossbow.getItemMeta();
+        applyItemModel(meta, "gluttony");
         meta.displayName(Component.text("Gluttony", NamedTextColor.YELLOW)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -663,6 +696,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createEnvy() {
         ItemStack spear = new ItemStack(envyMaterial);
         ItemMeta meta = spear.getItemMeta();
+        applyItemModel(meta, "envy");
         meta.displayName(Component.text("Envy", NamedTextColor.DARK_PURPLE)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -701,6 +735,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         fallenFlightCooldowns.remove(id);  // Fallen Angel flight
         fallenInvisCooldowns.remove(id);   // Fallen Angel invisibility
         fallenStunCooldowns.remove(id);    // Fallen Angel stun
+        tentacleCooldowns.remove(id);      // Wrath tentacles
+        greatTentacleCooldowns.remove(id); // Wrath great tentacle
         gluttonyBeamCooldowns.remove(id);  // Gluttony beam
         gluttonyDisarmCooldowns.remove(id); // Gluttony disarm
     }
@@ -708,6 +744,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createDiligence() {
         ItemStack trident = new ItemStack(Material.TRIDENT);
         ItemMeta meta = trident.getItemMeta();
+        applyItemModel(meta, "diligence");
         meta.displayName(Component.text("Diligence", NamedTextColor.GOLD)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -729,6 +766,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createSloth() {
         ItemStack axe = new ItemStack(Material.NETHERITE_AXE);
         ItemMeta meta = axe.getItemMeta();
+        applyItemModel(meta, "sloth");
         meta.displayName(Component.text("Sloth", NamedTextColor.DARK_GREEN)
                 .decoration(TextDecoration.BOLD, true)
                 .decoration(TextDecoration.ITALIC, false));
@@ -760,6 +798,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (cmd.getName().equalsIgnoreCase("souls")) {
             handleSouls(sender, args);
+            return true;
+        }
+        if (cmd.getName().equalsIgnoreCase("wrathpack")) {
+            handleWrathPack(sender, args);
             return true;
         }
         if (cmd.getName().equalsIgnoreCase("structure")) {
@@ -969,7 +1011,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (!isWrath(held)) return;
 
-        if (player.isSneaking()) {
+        if (player.isSneaking()) {          // Shift + right-click: tentacles
+            wrathTentacles(player);
+            return;
+        }
+        if (player.isSprinting()) {         // Sprint + right-click: the ring (moved here)
             toggleRing(player);
             return;
         }
@@ -1020,6 +1066,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         fallenFlightCooldowns.remove(id);
         fallenInvisCooldowns.remove(id);
         fallenStunCooldowns.remove(id);
+        tentacleCooldowns.remove(id);
+        greatTentacleCooldowns.remove(id);
         wingCooldowns.remove(id);
         hornCooldowns.remove(id);
         fireballCooldowns.remove(id);
@@ -1415,6 +1463,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     @EventHandler
     public void onPowerKey(PlayerSwapHandItemsEvent event) {
         Player p = event.getPlayer();
+        if (isWrath(p.getInventory().getItemInMainHand())) {   // holding Wrath: F smashes with the Great Tentacle
+            event.setCancelled(true);
+            greatTentacle(p);
+            return;
+        }
         String power = gamesActive ? powers.get(p.getUniqueId()) : null;
         if (power == null) return;
         event.setCancelled(true);
@@ -2081,6 +2134,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private ItemStack createSoulShard(int value) {
         ItemStack shard = new ItemStack(Material.ECHO_SHARD);
         ItemMeta meta = shard.getItemMeta();
+        applyItemModel(meta, "soul");
         meta.displayName(Component.text("Soul", NamedTextColor.AQUA).decoration(TextDecoration.ITALIC, false));
         meta.lore(List.of(
                 Component.text("Worth " + fmt(value) + " soul" + (value == 1 ? "" : "s"), NamedTextColor.GRAY)
@@ -2932,6 +2986,312 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 }
             }
         }
+    }
+
+    // ---------------- Resource pack (3D models) ----------------
+
+    // Only gives items the pack's model when it is turned on, so players without the pack never see a missing model
+    private void applyItemModel(ItemMeta meta, String id) {
+        if (getConfig().getBoolean("resourcepack.models", false)) {
+            meta.setItemModel(new NamespacedKey(this, id));
+        }
+    }
+
+    private String modelIdFor(ItemStack item) {
+        if (item == null || item.getType().isAir()) return null;
+        if (isWrath(item)) return "wrath";
+        if (isPatience(item)) return "patience";
+        if (isSloth(item)) return "sloth";
+        if (isDiligence(item)) return "diligence";
+        if (isEnvy(item)) return "envy";
+        if (isCharity(item)) return "charity";
+        if (isGluttony(item)) return "gluttony";
+        if (isGreed(item)) return "greed";
+        if (isTemperance(item)) return "temperance";
+        if (isPride(item)) return "pride";
+        if (isDogsRod(item)) return "dogs";
+        if (soulValueOf(item) > 0) return "soul";
+        return null;
+    }
+
+    private void handleWrathPack(CommandSender sender, String[] args) {
+        String sub = args.length == 0 ? "status" : args[0].toLowerCase();
+        boolean on = getConfig().getBoolean("resourcepack.models", false);
+        switch (sub) {
+            case "on", "off" -> {
+                if (!sender.hasPermission("wrathpack.admin")) {
+                    sender.sendMessage(Component.text("You can't use that.", NamedTextColor.RED));
+                    return;
+                }
+                getConfig().set("resourcepack.models", sub.equals("on"));
+                saveConfig();
+                sender.sendMessage(Component.text("3D models are now " + sub.toUpperCase()
+                        + " for newly created items. Use /wrathpack refresh to update items you already hold.",
+                        NamedTextColor.GREEN));
+            }
+            case "refresh" -> {
+                if (!(sender instanceof Player p)) {
+                    sender.sendMessage("Only players hold items.");
+                    return;
+                }
+                PlayerInventory inv = p.getInventory();
+                int changed = 0;
+                for (int i = 0; i < inv.getSize(); i++) {
+                    ItemStack item = inv.getItem(i);
+                    String id = modelIdFor(item);
+                    if (id == null) continue;
+                    ItemMeta meta = item.getItemMeta();
+                    meta.setItemModel(on ? new NamespacedKey(this, id) : null);
+                    item.setItemMeta(meta);
+                    inv.setItem(i, item);
+                    changed++;
+                }
+                p.sendMessage(Component.text("Updated " + changed + " item" + (changed == 1 ? "" : "s")
+                        + (on ? " to use the 3D models." : " back to normal."), NamedTextColor.GREEN));
+            }
+            default -> sender.sendMessage(Component.text("3D models are " + (on ? "ON" : "OFF")
+                    + ". Use /wrathpack <on|off|refresh>.", NamedTextColor.GRAY));
+        }
+    }
+
+    // ---------------- Wrath tentacles ----------------
+
+    private boolean tentacleCanAffect(Entity e, Player caster) {
+        if (!(e instanceof LivingEntity) || e instanceof ArmorStand || e.equals(caster) || isMinion(e)) return false;
+        return !(e instanceof Player sp && (sp.getGameMode() == GameMode.SPECTATOR || sp.getGameMode() == GameMode.CREATIVE));
+    }
+
+    private String formatDuration(long ms) {
+        long totalMin = ms / 60000;
+        if (totalMin >= 60) return (totalMin / 60) + "h " + (totalMin % 60) + "m";
+        if (totalMin >= 2) return totalMin + " min";
+        return (long) Math.ceil(ms / 1000.0) + "s";
+    }
+
+    private void drawCurve(World w, Vector p0, Vector p1, Vector p2, int samples, Particle.DustOptions body,
+                           Particle.DustOptions accent, int count, double spread) {
+        for (int i = 0; i <= samples; i++) {
+            double t = (double) i / samples;
+            double u = 1 - t;
+            Vector pt = p0.clone().multiply(u * u).add(p1.clone().multiply(2 * u * t)).add(p2.clone().multiply(t * t));
+            w.spawnParticle(Particle.DUST, pt.toLocation(w), count, spread, spread, spread, 0, i % 3 == 0 ? accent : body);
+        }
+    }
+
+    // Shift + right-click: five tentacles burst from the ground, seize things near you and crush them
+    private void wrathTentacles(Player p) {
+        UUID id = p.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = tentacleCooldowns.get(id);
+        if (last != null && now - last < TENTACLE_COOLDOWN_MS) {
+            sendCooldown(p, "Tentacles", TENTACLE_COOLDOWN_MS - (now - last));
+            return;
+        }
+        tentacleCooldowns.put(id, now);
+
+        World w = p.getWorld();
+        Location pl = p.getLocation();
+        java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+        Set<UUID> grabbed = new HashSet<>();
+        List<Tentacle> list = new ArrayList<>();
+        for (int i = 0; i < TENTACLE_COUNT; i++) {
+            double a = 2 * Math.PI * i / TENTACLE_COUNT + rnd.nextDouble(0.4);
+            Tentacle t = new Tentacle();
+            t.root = pl.clone().add(Math.cos(a) * 4, 0, Math.sin(a) * 4);
+            t.phase = rnd.nextDouble(2 * Math.PI);
+            list.add(t);
+        }
+        w.playSound(pl, Sound.ENTITY_WARDEN_DIG, 1.5f, 0.7f);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || p.isDead() || ticks >= TENTACLE_DURATION_TICKS) {
+                    for (Tentacle t : list) {
+                        if (t.target != null && t.target.isValid()) {
+                            t.target.setVelocity(new Vector(0, 0.7, 0)); // flung into the air when released
+                        }
+                    }
+                    cancel();
+                    return;
+                }
+                ticks += 2;
+                for (Tentacle t : list) updateTentacle(p, t, ticks, grabbed);
+            }
+        }.runTaskTimer(this, 0L, 2L);
+    }
+
+    private void updateTentacle(Player p, Tentacle t, int ticks, Set<UUID> grabbed) {
+        World w = t.root.getWorld();
+
+        // Look for something to grab
+        if (t.target == null || !t.target.isValid() || t.target.isDead()) {
+            if (t.target != null) grabbed.remove(t.target.getUniqueId());
+            t.target = null;
+            LivingEntity best = null;
+            double bestDist = TENTACLE_RANGE * TENTACLE_RANGE;
+            for (Entity e : p.getNearbyEntities(TENTACLE_RANGE, TENTACLE_RANGE, TENTACLE_RANGE)) {
+                if (!tentacleCanAffect(e, p) || grabbed.contains(e.getUniqueId())) continue;
+                double d = e.getLocation().distanceSquared(p.getLocation());
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = (LivingEntity) e;
+                }
+            }
+            if (best != null) {
+                t.target = best;
+                grabbed.add(best.getUniqueId());
+                Vector away = p.getLocation().toVector().subtract(best.getLocation().toVector()).setY(0);
+                if (away.lengthSquared() < 0.01) away = new Vector(1, 0, 0);
+                t.root = best.getLocation().clone().add(away.normalize().multiply(1.5)); // it bursts up beside its prey
+                t.born = ticks;
+                w.playSound(best.getLocation(), Sound.ENTITY_WARDEN_TENDRIL_CLICKS, 1.5f, 0.6f);
+            }
+        }
+
+        Location tip;
+        if (t.target != null) {
+            LivingEntity target = t.target;
+            Location hold = t.root.clone().add(0, 2.5, 0);
+            Vector pull = hold.toVector().subtract(target.getLocation().toVector());
+            if (pull.length() > 0.15) {
+                pull.multiply(0.35);
+                if (pull.length() > 0.8) pull.normalize().multiply(0.8);
+                target.setVelocity(pull);
+            }
+            target.setFallDistance(0f);
+            tip = target.getLocation().add(0, 1.0, 0);
+            if (ticks > t.born && (ticks - t.born) % TENTACLE_HIT_INTERVAL_TICKS == 0) {
+                target.setNoDamageTicks(0);
+                target.damage(TENTACLE_DAMAGE, p);
+                w.spawnParticle(Particle.DAMAGE_INDICATOR, tip, 3, 0.3, 0.3, 0.3, 0.0);
+            }
+        } else {
+            double a = t.phase + ticks * 0.2;
+            tip = t.root.clone().add(Math.cos(a) * 1.5, 3 + Math.sin(ticks * 0.3) * 0.8, Math.sin(a) * 1.5);
+        }
+
+        // Draw it: grows out of the ground, then follows its prey
+        double growth = Math.min(1.0, (ticks - t.born + 2) / 8.0);
+        Vector r = t.root.toVector();
+        Vector tipV = r.clone().add(tip.toVector().subtract(r).multiply(growth));
+        Vector span = tipV.clone().subtract(r);
+        Vector perp = new Vector(-span.getZ(), 0, span.getX());
+        if (perp.lengthSquared() > 0.0001) perp.normalize();
+        else perp = new Vector(1, 0, 0);
+        Vector ctrl = r.clone().add(tipV).multiply(0.5).add(new Vector(0, 2.2 * growth, 0))
+                .add(perp.multiply(Math.sin(ticks * 0.35) * 0.9 * growth));
+        drawCurve(w, r, ctrl, tipV, 14, new Particle.DustOptions(Color.fromRGB(115, 10, 28), 2.0f),
+                new Particle.DustOptions(Color.fromRGB(205, 45, 65), 1.5f), 2, 0.07);
+        w.spawnParticle(Particle.SOUL_FIRE_FLAME, tipV.toLocation(w), 2, 0.1, 0.1, 0.1, 0.01);
+    }
+
+    // F while holding Wrath: one huge tentacle rises, smashes down, and sends a wave across the ground
+    private void greatTentacle(Player p) {
+        UUID id = p.getUniqueId();
+        long now = System.currentTimeMillis();
+        Long last = greatTentacleCooldowns.get(id);
+        if (last != null && now - last < GREAT_TENTACLE_COOLDOWN_MS) {
+            hudPause.put(id, now + 1500);
+            p.sendActionBar(Component.text("Great Tentacle ready in "
+                    + formatDuration(GREAT_TENTACLE_COOLDOWN_MS - (now - last)), NamedTextColor.GRAY));
+            return;
+        }
+
+        World w = p.getWorld();
+        Location eye = p.getEyeLocation();
+        Vector dir = eye.getDirection().normalize();
+        RayTraceResult hit = w.rayTraceBlocks(eye, dir, 25, FluidCollisionMode.NEVER, true);
+        Location impact;
+        if (hit != null) {
+            impact = hit.getHitPosition().toLocation(w);
+        } else {
+            Vector flat = dir.clone().setY(0);
+            if (flat.lengthSquared() < 0.001) flat = new Vector(0, 0, 1);
+            impact = p.getLocation().add(flat.normalize().multiply(12));
+        }
+        greatTentacleCooldowns.put(id, now);
+
+        final Location target = impact.clone();
+        Vector horiz = target.toVector().subtract(p.getLocation().toVector()).setY(0);
+        if (horiz.lengthSquared() < 0.01) horiz = new Vector(0, 0, 1);
+        final Vector rootVec = target.toVector().add(horiz.normalize().multiply(8)); // it rises beyond the target...
+        rootVec.setY(target.getY());
+        w.playSound(target, Sound.ENTITY_WARDEN_EMERGE, 2.0f, 0.5f);
+
+        Particle.DustOptions body = new Particle.DustOptions(Color.fromRGB(105, 8, 24), 3.2f);
+        Particle.DustOptions accent = new Particle.DustOptions(Color.fromRGB(215, 50, 70), 2.4f);
+
+        new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                ticks += 2;
+                // ...climbs 14 blocks into the air, then slams back down onto the target
+                double height = ticks <= 24 ? 14.0 * ticks / 24.0 : Math.max(0.0, 14.0 * (1 - (ticks - 24) / 8.0));
+                Vector tip = target.toVector().add(new Vector(0, height, 0));
+                Vector ctrl = rootVec.clone().add(tip).multiply(0.5).add(new Vector(0, 6.0 * Math.min(1.0, ticks / 24.0), 0));
+                drawCurve(w, rootVec, ctrl, tip, 24, body, accent, 5, 0.35);
+                w.spawnParticle(Particle.SOUL_FIRE_FLAME, tip.toLocation(w), 8, 0.3, 0.3, 0.3, 0.02);
+                if (ticks <= 24 && ticks % 4 == 0) {
+                    w.spawnParticle(Particle.CLOUD, rootVec.toLocation(w), 6, 0.8, 0.1, 0.8, 0.02);
+                }
+                if (ticks >= 32) {
+                    cancel();
+                    greatTentacleSmash(p, target);
+                }
+            }
+        }.runTaskTimer(this, 0L, 2L);
+    }
+
+    private void greatTentacleSmash(Player p, Location impact) {
+        World w = impact.getWorld();
+        w.spawnParticle(Particle.EXPLOSION_EMITTER, impact, 1);
+        w.playSound(impact, Sound.ENTITY_GENERIC_EXPLODE, 2.0f, 0.6f);
+        w.playSound(impact, Sound.ENTITY_WARDEN_SONIC_BOOM, 1.5f, 0.6f);
+
+        BlockData ground = impact.clone().add(0, -0.5, 0).getBlock().getBlockData();
+        if (ground.getMaterial().isAir()) ground = Material.STONE.createBlockData();
+        final BlockData groundData = ground;
+        Set<UUID> struck = new HashSet<>();
+        Particle.DustOptions red = new Particle.DustOptions(Color.fromRGB(210, 35, 45), 1.6f);
+
+        // The wave rolls outward one block per tick until it reaches 15 blocks
+        new BukkitRunnable() {
+            double r = 1.0;
+
+            @Override
+            public void run() {
+                r += 1.0;
+                int points = Math.max(24, (int) (2 * Math.PI * r * 1.3));
+                for (int i = 0; i < points; i++) {
+                    double a = 2 * Math.PI * i / points;
+                    Location pt = impact.clone().add(Math.cos(a) * r, 0.2, Math.sin(a) * r);
+                    w.spawnParticle(Particle.BLOCK, pt, 3, 0.2, 0.3, 0.2, 0, groundData);
+                    if (i % 2 == 0) w.spawnParticle(Particle.DUST, pt.clone().add(0, 0.6, 0), 1, 0, 0, 0, 0, red);
+                }
+                boolean first = r <= 2.0;
+                for (Entity e : w.getNearbyEntities(impact, r + 1, 4, r + 1)) {
+                    if (!tentacleCanAffect(e, p) || struck.contains(e.getUniqueId())) continue;
+                    double dx = e.getLocation().getX() - impact.getX();
+                    double dz = e.getLocation().getZ() - impact.getZ();
+                    double d = Math.hypot(dx, dz);
+                    if (d > r + 0.5 || (!first && d < r - 1.6)) continue;
+                    struck.add(e.getUniqueId());
+                    LivingEntity le = (LivingEntity) e;
+                    le.setNoDamageTicks(0);
+                    le.damage(GREAT_TENTACLE_DAMAGE, p);
+                    Vector push = new Vector(dx, 0, dz);
+                    if (push.lengthSquared() > 0.01) push.normalize().multiply(1.3);
+                    push.setY(0.9);
+                    le.setVelocity(push);
+                }
+                if (r >= GREAT_TENTACLE_RADIUS) cancel();
+            }
+        }.runTaskTimer(this, 0L, 1L);
     }
 
     // ---------------- Fallen Angel race ----------------
@@ -4336,6 +4696,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             String prefix = args[0].toLowerCase();
             options.removeIf(o -> !o.startsWith(prefix));
             return options;
+        }
+        if (cmd.getName().equalsIgnoreCase("wrathpack")) {
+            if (args.length == 1) {
+                List<String> options = new ArrayList<>(List.of("refresh", "on", "off"));
+                options.removeIf(o -> !o.startsWith(args[0].toLowerCase()));
+                return options;
+            }
+            return java.util.Collections.emptyList();
         }
         if (cmd.getName().equalsIgnoreCase("structure")) {
             if (args.length == 1) {
