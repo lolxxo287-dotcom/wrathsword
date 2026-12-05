@@ -44,6 +44,9 @@ import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import net.kyori.adventure.text.format.TextColor;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -161,6 +164,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private static final int SERAPH_SPAWN_DELAY_TICKS = 100;    // it arrives 5 seconds after the 15th demon falls
     private static final int SERAPH_BLESSING_TICKS = 160;       // gift mode: stay near it for 8 seconds
     private static final int SERAPH_TIMEOUT_TICKS = 2400;       // it leaves after 2 minutes if ignored
+
+    // ---- Lust chestplate ----
+    private static final double LUST_BASE_HEALTH = 20.0;          // normal max health (10 hearts)
+    private static final double LUST_MAX_BONUS_HP = 40.0;         // +20 hearts is the most it can steal
+    private static final double LUST_HP_PER_SOUL = 0.5;           // a mob worth 1 soul steals half a point of health
 
     // ---- Wrath tentacles ----
     private static final int TENTACLE_COUNT = 5;
@@ -361,6 +369,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private boolean soulsDirty = false;
     private NamespacedKey demonKey;
     private NamespacedKey soulKey;          // marks an echo shard and holds its soul value
+    private NamespacedKey lustKey;
+    private final Map<UUID, Double> lustBonus = new HashMap<>();   // stolen health, in HP (2 per heart)
+    private final Set<UUID> lustActive = new HashSet<>();
     private NamespacedKey soulDropKey;      // who a dropped soul belongs to, and when it dropped
     private final List<BossBar> demonBars = new ArrayList<>();
 
@@ -462,6 +473,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         trialKey = new NamespacedKey(this, "trial_display");
         demonKey = new NamespacedKey(this, "demon");
         soulKey = new NamespacedKey(this, "soul_value");
+        lustKey = new NamespacedKey(this, "lust_chestplate");
+        getServer().getScheduler().runTaskTimer(this, this::tickLust, 10L, 10L);
         soulDropKey = new NamespacedKey(this, "soul_drop");
         seraphKey = new NamespacedKey(this, "seraph");
         fallenKey = new NamespacedKey(this, "fallen_angel");
@@ -498,6 +511,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         new ArrayList<>(hornTasks.keySet()).forEach(this::endHorns);
         trials.forEach(this::removeTrialMobs);
         saveSouls();
+        for (Player pl : getServer().getOnlinePlayers()) {
+            if (lustActive.remove(pl.getUniqueId())) setBaseHealth(pl, LUST_BASE_HEALTH);
+        }
         demonBars.forEach(BossBar::removeAll);
         demonBars.clear();
         new ArrayList<>(seraphs.keySet()).forEach(this::endSeraph);
@@ -888,10 +904,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
         if (cmd.getName().equalsIgnoreCase("sinners")) {
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(
-                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed(), createTemperance(), createPride());
+                    createWrath(), createPatience(), createSloth(), createDiligence(), createEnvy(), createCharity(), createGluttony(), createGreed(), createTemperance(), createPride(), createLust());
             // If the inventory is full, drop whatever didn't fit at your feet
             leftover.values().forEach(i -> player.getWorld().dropItemNaturally(player.getLocation(), i));
-            player.sendMessage(Component.text("You have received all ten sinner items.", NamedTextColor.DARK_RED));
+            player.sendMessage(Component.text("You have received all eleven sinner items.", NamedTextColor.DARK_RED));
         } else if (cmd.getName().equalsIgnoreCase("patience")) {
             player.getInventory().addItem(createPatience());
             player.sendMessage(Component.text("You have received Patience.", NamedTextColor.AQUA));
@@ -907,6 +923,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         } else if (cmd.getName().equalsIgnoreCase("temperance")) {
             player.getInventory().addItem(createTemperance());
             player.sendMessage(Component.text("You have received Temperance.", NamedTextColor.BLUE));
+        } else if (cmd.getName().equalsIgnoreCase("lust")) {
+            player.getInventory().addItem(createLust());
+            player.sendMessage(Component.text("You have received Lust.", TextColor.color(255, 79, 163)));
         } else if (cmd.getName().equalsIgnoreCase("greed")) {
             player.getInventory().addItem(createGreed());
             player.sendMessage(Component.text("You have received Greed.", NamedTextColor.GOLD));
@@ -1062,6 +1081,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         endSeraph(id);
         seraphPending.remove(id);
         hudPause.remove(id);
+        if (lustActive.remove(id)) setBaseHealth(event.getPlayer(), LUST_BASE_HEALTH);
         endInvis(id);
         fallenFlightCooldowns.remove(id);
         fallenInvisCooldowns.remove(id);
@@ -1662,6 +1682,16 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         loadIntMap("enhance", enhanceLevels);
         loadIntMap("demonkills", demonKills);
         loadIntMap("kills", kills);
+        ConfigurationSection lustSec = getConfig().getConfigurationSection("lust");
+        if (lustSec != null) {
+            for (String key : lustSec.getKeys(false)) {
+                try {
+                    lustBonus.put(UUID.fromString(key), lustSec.getDouble(key));
+                } catch (IllegalArgumentException ignored) {
+                    // skip a bad entry
+                }
+            }
+        }
         for (String entry : getConfig().getStringList("formunlocked")) {
             try {
                 formUnlocked.add(UUID.fromString(entry));
@@ -1717,6 +1747,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         getConfig().set("kills", null);
         for (Map.Entry<UUID, Integer> e : kills.entrySet()) {
             getConfig().set("kills." + e.getKey(), e.getValue());
+        }
+        getConfig().set("lust", null);
+        for (Map.Entry<UUID, Double> e : lustBonus.entrySet()) {
+            getConfig().set("lust." + e.getKey(), e.getValue());
         }
         getConfig().set("formunlocked", formUnlocked.stream().map(UUID::toString).toList());
         getConfig().set("hudoff", hudOff.stream().map(UUID::toString).toList());
@@ -2129,6 +2163,115 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 .append(Component.text("!", NamedTextColor.DARK_RED)));
     }
 
+    // ---------------- Lust (heart-stealing chestplate) ----------------
+
+    private ItemStack createLust() {
+        ItemStack chest = new ItemStack(Material.NETHERITE_CHESTPLATE);
+        ItemMeta meta = chest.getItemMeta();
+        applyItemModel(meta, "lust");
+        meta.displayName(Component.text("Lust", TextColor.color(255, 79, 163))
+                .decoration(TextDecoration.BOLD, true)
+                .decoration(TextDecoration.ITALIC, false));
+        meta.lore(java.util.List.of(
+                Component.text("Slay hostile mobs and players to steal their hearts", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Every stolen heart raises your maximum health", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("Up to +20 hearts, and only while you wear it", NamedTextColor.GRAY)
+                        .decoration(TextDecoration.ITALIC, false)));
+        meta.getPersistentDataContainer().set(lustKey, PersistentDataType.BYTE, (byte) 1);
+        chest.setItemMeta(meta);
+        return chest;
+    }
+
+    private boolean isLust(ItemStack item) {
+        if (item == null || item.getType() != Material.NETHERITE_CHESTPLATE || !item.hasItemMeta()) return false;
+        return item.getItemMeta().getPersistentDataContainer().has(lustKey, PersistentDataType.BYTE);
+    }
+
+    private void setBaseHealth(Player p, double value) {
+        AttributeInstance inst = p.getAttribute(Attribute.MAX_HEALTH);
+        if (inst == null) return;
+        inst.setBaseValue(value);
+        if (p.getHealth() > inst.getValue()) p.setHealth(inst.getValue());
+    }
+
+    // While Lust is worn, the stolen hearts count; take it off and your health goes back to normal
+    private void tickLust() {
+        for (Player p : getServer().getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            AttributeInstance inst = p.getAttribute(Attribute.MAX_HEALTH);
+            if (inst == null) continue;
+            if (isLust(p.getInventory().getChestplate())) {
+                double desired = LUST_BASE_HEALTH + lustBonus.getOrDefault(id, 0.0);
+                if (Math.abs(inst.getBaseValue() - desired) > 0.001) inst.setBaseValue(desired);
+                lustActive.add(id);
+            } else if (lustActive.remove(id)) {
+                setBaseHealth(p, LUST_BASE_HEALTH);
+            }
+        }
+    }
+
+    private void stealHearts(Player p, double hp, Location from) {
+        UUID id = p.getUniqueId();
+        double have = lustBonus.getOrDefault(id, 0.0);
+        hudPause.put(id, System.currentTimeMillis() + 1500);
+        if (have >= LUST_MAX_BONUS_HP) {
+            p.sendActionBar(Component.text("Lust is sated: +" + (int) (LUST_MAX_BONUS_HP / 2) + " hearts",
+                    TextColor.color(255, 79, 163)));
+            return;
+        }
+        double gained = Math.min(hp, LUST_MAX_BONUS_HP - have);
+        double total = have + gained;
+        lustBonus.put(id, total);
+        soulsDirty = true;
+
+        AttributeInstance inst = p.getAttribute(Attribute.MAX_HEALTH);
+        if (inst != null) {
+            inst.setBaseValue(LUST_BASE_HEALTH + total);
+            p.setHealth(Math.min(inst.getValue(), p.getHealth() + gained)); // the stolen hearts arrive full
+        }
+
+        // A trail of hearts flows from the victim into you
+        Location start = from.clone().add(0, 1, 0);
+        Location end = p.getLocation().add(0, 1, 0);
+        if (start.getWorld() != null && start.getWorld().equals(end.getWorld())) {
+            Vector step = end.toVector().subtract(start.toVector());
+            for (int i = 0; i <= 10; i++) {
+                start.getWorld().spawnParticle(Particle.HEART, start.clone().add(step.clone().multiply(i / 10.0)),
+                        1, 0.1, 0.1, 0.1, 0);
+            }
+        }
+        p.playSound(p.getLocation(), Sound.BLOCK_AMETHYST_BLOCK_CHIME, 1.0f, 1.5f);
+        p.sendActionBar(Component.text("Stole " + String.format("%.1f", gained / 2.0) + " hearts  (Lust +"
+                + String.format("%.1f", total / 2.0) + " / " + (int) (LUST_MAX_BONUS_HP / 2) + ")",
+                TextColor.color(255, 79, 163)));
+        if (total >= LUST_MAX_BONUS_HP) {
+            p.showTitle(Title.title(Component.text("LUST IS SATED", TextColor.color(255, 79, 163))
+                    .decoration(TextDecoration.BOLD, true), Component.text("+" + (int) (LUST_MAX_BONUS_HP / 2)
+                    + " hearts stolen", NamedTextColor.GRAY)));
+        }
+    }
+
+    // Kills made while wearing Lust steal hearts from hostile mobs, bosses and players
+    @EventHandler
+    public void onLustKill(EntityDeathEvent event) {
+        LivingEntity dead = event.getEntity();
+        Player killer = dead.getKiller();
+        if (killer == null || dead.equals(killer)) return;
+        if (!isLust(killer.getInventory().getChestplate())) return;
+        if (dead.getPersistentDataContainer().has(minionKey, PersistentDataType.STRING)) return; // your own summons
+
+        double hp;
+        if ("boss".equals(dead.getPersistentDataContainer().get(demonKey, PersistentDataType.STRING))) hp = 10.0;
+        else if (dead.getPersistentDataContainer().has(seraphKey, PersistentDataType.STRING)) hp = 20.0;
+        else if ("boss".equals(dead.getPersistentDataContainer().get(fallenKey, PersistentDataType.STRING))) hp = 20.0;
+        else if (dead instanceof Player) hp = 4.0;
+        else if (dead instanceof Enemy) hp = soulValue(dead.getType()) * LUST_HP_PER_SOUL;
+        else return;
+        stealHearts(killer, hp, dead.getLocation());
+    }
+
     // ---------------- Soul shards (souls as echo shard items) ----------------
 
     private ItemStack createSoulShard(int value) {
@@ -2340,6 +2483,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 .append(Component.text(" " + fmt(have) + " / " + fmt(SOUL_LIMIT), NamedTextColor.WHITE))
                 .append(Component.text("    Kills ", NamedTextColor.RED))
                 .append(Component.text(fmt(kills.getOrDefault(id, 0)), NamedTextColor.WHITE));
+        double stolen = lustBonus.getOrDefault(id, 0.0);
+        if (stolen > 0 && lustActive.contains(id)) {
+            hud = hud.append(Component.text("    Lust +" + String.format("%.1f", stolen / 2.0) + "/"
+                    + (int) (LUST_MAX_BONUS_HP / 2) + " hearts", TextColor.color(255, 79, 163)));
+        }
         String label = formLabel(id);
         if (label != null) {
             hud = hud.append(Component.text("    " + label, NamedTextColor.GOLD).decoration(TextDecoration.BOLD, true));
@@ -3009,6 +3157,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (isGreed(item)) return "greed";
         if (isTemperance(item)) return "temperance";
         if (isPride(item)) return "pride";
+        if (isLust(item)) return "lust";
         if (isDogsRod(item)) return "dogs";
         if (soulValueOf(item) > 0) return "soul";
         return null;
