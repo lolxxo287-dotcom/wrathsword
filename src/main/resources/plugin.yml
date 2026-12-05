@@ -39,6 +39,10 @@ commands:
     description: Gives you the Pride helmet
     usage: /pride
     permission: pride.give
+  lust:
+    description: Gives you the Lust chestplate
+    usage: /lust
+    permission: lust.give
   dogs:
     description: Gives you the Dogs fishing rod
     usage: /dogs
@@ -93,7 +97,7 @@ commands:
     usage: /clearcooldowns [player]
     permission: wrath.clearcooldowns
   sinners:
-    description: Gives you all ten items
+    description: Gives you all eleven items
     usage: /sinners
     permission: sinners.give
 permissions:
@@ -170,4 +174,7 @@ permissions:
     default: op
   wrathpack.admin:
     description: Allows turning the 3D models on or off
+    default: op
+  lust.give:
+    description: Allows giving yourself the Lust chestplate
     default: op
