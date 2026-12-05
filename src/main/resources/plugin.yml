@@ -81,6 +81,9 @@ commands:
     description: Summons the Fallen Angel or sets the Fallen Angel race
     usage: /fallenangel <summon|give|remove> [player]
     permission: fallen.admin
+  wrathpack:
+    description: Turns the 3D resource pack models on or off for the plugin's items
+    usage: /wrathpack [on|off|refresh]
   gluttony:
     description: Gives you the Gluttony crossbow
     usage: /gluttony
@@ -164,4 +167,7 @@ permissions:
     default: op
   fallen.admin:
     description: Allows summoning the Fallen Angel and setting its race
+    default: op
+  wrathpack.admin:
+    description: Allows turning the 3D models on or off
     default: op
