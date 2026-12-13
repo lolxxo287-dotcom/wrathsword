@@ -44,6 +44,10 @@ import org.bukkit.entity.Wolf;
 import org.bukkit.entity.Mob;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.block.data.Lightable;
+import org.bukkit.entity.BlockDisplay;
+import org.bukkit.util.Transformation;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
@@ -390,6 +394,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         int ritual = 0;            // gift mode progress
         int idle = 0;              // how long it has been waiting
         boolean phaseTwo = false;
+        AngelModel model;
     }
 
     private NamespacedKey seraphKey;
@@ -419,6 +424,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         LivingEntity target;
         double phase;
         int born = 0;
+        Chain chain;
     }
     private final Set<UUID> prideActive = new HashSet<>();
     private final Map<UUID, UUID> lookTargets = new HashMap<>();
@@ -519,6 +525,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         new ArrayList<>(seraphs.keySet()).forEach(this::endSeraph);
         new ArrayList<>(invisTasks.keySet()).forEach(this::endInvis);
         if (fallenBoss != null && fallenBoss.isValid()) fallenBoss.remove();
+        clearAllDisplays();
     }
 
     private ItemStack createWrath() {
@@ -1095,6 +1102,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         noFall.remove(id);
         BukkitTask task = rings.remove(id);
         if (task != null) task.cancel();
+        removeRingBlocks(id);
     }
 
     // ---------------- Patience ----------------
@@ -2811,6 +2819,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         st.entity = seraph;
         st.bar = bar;
         seraphs.put(id, st);
+        st.model = new AngelModel(seraph, false);
 
         w.strikeLightningEffect(spot);
         w.playSound(spot, Sound.BLOCK_BELL_RESONATE, 2.0f, 0.6f);
@@ -2839,7 +2848,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     return;
                 }
                 ticks += 4;
-                drawSeraph(seraph, ticks);
+                if (state.model != null) state.model.update(ticks);
 
                 if (state.mode.equals("GIFT")) {
                     tickSeraphGift(state, o, seraph);
@@ -2983,6 +2992,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void endSeraph(UUID id) {
         SeraphState st = seraphs.remove(id);
         if (st == null) return;
+        if (st.model != null) st.model.remove();
         st.bar.removeAll();
         if (st.entity.isValid()) {
             Location l = st.entity.getLocation().add(0, 2, 0);
@@ -3203,6 +3213,353 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // ---------------- Block models (real blocks, drawn with display entities) ----------------
+
+    private final Set<Display> trackedDisplays = new HashSet<>();
+    private final Map<UUID, List<BlockDisplay>> ringBlocks = new HashMap<>();
+    private static final Material[] TENTACLE_MATS = {Material.NETHER_WART_BLOCK, Material.RED_NETHER_BRICKS,
+            Material.NETHER_WART_BLOCK, Material.RED_CONCRETE};
+    private static final Material[] GREAT_TENTACLE_MATS = {Material.NETHER_WART_BLOCK, Material.RED_NETHER_BRICKS,
+            Material.CRIMSON_HYPHAE, Material.RED_CONCRETE};
+
+    private static class Chain {
+        final List<BlockDisplay> parts = new ArrayList<>();
+        Location origin;
+    }
+
+    private void killDisplay(Display d) {
+        if (d == null) return;
+        trackedDisplays.remove(d);
+        if (d.isValid()) d.remove();
+    }
+
+    private void clearAllDisplays() {
+        for (Display d : new ArrayList<>(trackedDisplays)) {
+            if (d.isValid()) d.remove();
+        }
+        trackedDisplays.clear();
+    }
+
+    private void removeRingBlocks(UUID id) {
+        List<BlockDisplay> list = ringBlocks.remove(id);
+        if (list != null) list.forEach(this::killDisplay);
+    }
+
+    // Makes teleports glide instead of snap, on servers that support it
+    private void smoothTeleport(Display d, int ticks) {
+        try {
+            Display.class.getMethod("setTeleportDuration", int.class).invoke(d, ticks);
+        } catch (ReflectiveOperationException ignored) {
+            // older servers just snap
+        }
+    }
+
+    private BlockDisplay spawnBlockDisplay(Location at, Material material, boolean bright) {
+        BlockDisplay d = at.getWorld().spawn(at, BlockDisplay.class, bd -> {
+            bd.setBlock(material.createBlockData());
+            bd.setPersistent(false);
+            bd.setDisplayWidth(24f);
+            bd.setDisplayHeight(24f);
+            bd.setViewRange(2.0f);
+            bd.setInterpolationDuration(2);
+            bd.setInterpolationDelay(0);
+            if (bright) bd.setBrightness(new Display.Brightness(15, 15));
+        });
+        trackedDisplays.add(d);
+        smoothTeleport(d, 2);
+        return d;
+    }
+
+    // Puts a block's centre at "offset" from the display's position, turned by rot and stretched by scale
+    private Transformation blockTransform(Vector3f offset, Quaternionf rot, Vector3f scale) {
+        Vector3f t = new Vector3f(offset);
+        Vector3f half = new Vector3f(scale).mul(0.5f).rotate(rot);
+        t.sub(half);
+        return new Transformation(t, new Quaternionf(rot), new Vector3f(scale), new Quaternionf());
+    }
+
+    private void setTransform(Display d, Transformation t, int interpolationTicks) {
+        d.setInterpolationDelay(0);
+        d.setInterpolationDuration(interpolationTicks);
+        d.setTransformation(t);
+    }
+
+    private Vector bezier(Vector p0, Vector p1, Vector p2, double t) {
+        double u = 1 - t;
+        return p0.clone().multiply(u * u).add(p1.clone().multiply(2 * u * t)).add(p2.clone().multiply(t * t));
+    }
+
+    private Chain createChain(Location root, int segments, Material[] mats, Material tip) {
+        Chain c = new Chain();
+        c.origin = root.clone();
+        for (int i = 0; i < segments; i++) {
+            boolean last = i == segments - 1;
+            c.parts.add(spawnBlockDisplay(root, last ? tip : mats[i % mats.length], last));
+        }
+        return c;
+    }
+
+    private void moveChain(Chain c, Location newOrigin) {
+        if (c == null) return;
+        c.origin = newOrigin.clone();
+        for (BlockDisplay d : c.parts) d.teleport(newOrigin);
+    }
+
+    private void removeChain(Chain c) {
+        if (c == null) return;
+        for (BlockDisplay d : c.parts) killDisplay(d);
+        c.parts.clear();
+    }
+
+    // Lays the chain of blocks along a curve, thick at the base and thin at the tip
+    private void updateChain(Chain c, Vector p0, Vector p1, Vector p2, double widthBase, double widthTip, int interp) {
+        int n = c.parts.size();
+        if (n == 0) return;
+        Vector origin = c.origin.toVector();
+        double segLen = (p0.distance(p1) + p1.distance(p2)) / n;
+        for (int i = 0; i < n; i++) {
+            double t = n == 1 ? 0 : (double) i / (n - 1);
+            Vector pt = bezier(p0, p1, p2, t);
+            Vector tan = bezier(p0, p1, p2, Math.min(1.0, t + 0.02)).subtract(bezier(p0, p1, p2, Math.max(0.0, t - 0.02)));
+            if (tan.lengthSquared() < 1e-8) tan = new Vector(0, 1, 0);
+            tan.normalize();
+            double w = widthBase + (widthTip - widthBase) * t;
+            double len = Math.max(w, segLen * 1.3);
+            Quaternionf rot = new Quaternionf().rotationTo(new Vector3f(0, 1, 0),
+                    new Vector3f((float) tan.getX(), (float) tan.getY(), (float) tan.getZ()));
+            Vector3f off = new Vector3f((float) (pt.getX() - origin.getX()), (float) (pt.getY() - origin.getY()),
+                    (float) (pt.getZ() - origin.getZ()));
+            setTransform(c.parts.get(i), blockTransform(off, rot, new Vector3f((float) w, (float) len, (float) w)), interp);
+        }
+    }
+
+    // A glowing beam made of one long stretched block that thins out and vanishes
+    private void blockBeam(Location from, Vector dir, double length, Material mat, float thickness, int life) {
+        Vector d = dir.clone().normalize();
+        Location mid = from.clone().add(d.clone().multiply(length / 2));
+        BlockDisplay bd = spawnBlockDisplay(mid, mat, true);
+        Quaternionf rot = new Quaternionf().rotationTo(new Vector3f(0, 0, 1),
+                new Vector3f((float) d.getX(), (float) d.getY(), (float) d.getZ()));
+        setTransform(bd, blockTransform(new Vector3f(), rot, new Vector3f(thickness, thickness, (float) length)), 1);
+        getServer().getScheduler().runTaskLater(this, () -> {
+            if (bd.isValid()) {
+                setTransform(bd, blockTransform(new Vector3f(), rot, new Vector3f(0.02f, 0.02f, (float) length)), life);
+            }
+        }, 2L);
+        getServer().getScheduler().runTaskLater(this, () -> killDisplay(bd), life + 4L);
+    }
+
+    // ---------------- Seraph and Fallen Angel models ----------------
+
+    private enum PartKind { STATIC, FEATHER, WING_EYE, HALO }
+
+    private static class ModelPart {
+        PartKind kind = PartKind.STATIC;
+        Material mat;
+        boolean bright;
+        float cx, cy, cz, sx, sy, sz, rx, ry, rz;          // a fixed block (angles in degrees)
+        int side;                                          // wings: -1 left, +1 right
+        float rootY, zOff, theta, len, flapDir, along;     // wings
+        float haloAngle, haloRadius, haloY;                // halo
+    }
+
+    // A blocky, mob-like body with a halo and layered wings, all made of real blocks
+    private class AngelModel {
+        final LivingEntity boss;
+        final boolean fallen;
+        final List<ModelPart> parts = new ArrayList<>();
+        final List<BlockDisplay> displays = new ArrayList<>();
+        Location lastBase;
+
+        AngelModel(LivingEntity boss, boolean fallen) {
+            this.boss = boss;
+            this.fallen = fallen;
+            buildParts();
+            Location base = boss.getLocation();
+            for (ModelPart p : parts) displays.add(spawnBlockDisplay(base, p.mat, p.bright));
+            update(0);
+        }
+
+        void remove() {
+            for (BlockDisplay d : displays) killDisplay(d);
+            displays.clear();
+        }
+
+        private void st(Material m, double cx, double cy, double cz, double sx, double sy, double sz,
+                        double rx, double ry, double rz, boolean bright) {
+            ModelPart p = new ModelPart();
+            p.mat = m;
+            p.bright = bright;
+            p.cx = (float) cx; p.cy = (float) cy; p.cz = (float) cz;
+            p.sx = (float) sx; p.sy = (float) sy; p.sz = (float) sz;
+            p.rx = (float) rx; p.ry = (float) ry; p.rz = (float) rz;
+            parts.add(p);
+        }
+
+        private void st(Material m, double cx, double cy, double cz, double sx, double sy, double sz, boolean bright) {
+            st(m, cx, cy, cz, sx, sy, sz, 0, 0, 0, bright);
+        }
+
+        private void buildParts() {
+            Material robe = fallen ? Material.BLACK_CONCRETE : Material.WHITE_CONCRETE;
+            Material body = fallen ? Material.COAL_BLOCK : Material.QUARTZ_BLOCK;
+            Material head = fallen ? Material.POLISHED_BLACKSTONE : Material.QUARTZ_BLOCK;
+            Material trim = fallen ? Material.CRYING_OBSIDIAN : Material.GOLD_BLOCK;
+            Material hand = fallen ? Material.POLISHED_BLACKSTONE : Material.SMOOTH_QUARTZ;
+
+            // robe, torso and sash
+            st(robe, 0, 0.85, 0, 1.6, 0.85, 1.05, false);
+            st(robe, fallen ? 0.12 : 0, 1.55, 0, 1.3, 0.6, 0.9, 0, 0, fallen ? 5 : 0, false);
+            st(body, 0, 2.25, 0, 1.05, 0.85, 0.7, false);
+            st(trim, 0, 1.9, 0, 1.1, 0.16, 0.75, true);
+
+            // arms and hands
+            for (int s = -1; s <= 1; s += 2) {
+                st(body, s * 0.72, 2.2, 0.12, 0.3, 0.85, 0.3, -25, 0, 0, false);
+                st(hand, s * 0.72, 1.7, 0.42, 0.28, 0.28, 0.28, false);
+            }
+
+            // head and face
+            st(head, 0, 3.0, 0, 0.78, 0.78, 0.78, false);
+            if (fallen) {
+                for (int s = -1; s <= 1; s += 2) {
+                    st(Material.RED_CONCRETE, s * 0.19, 3.05, 0.395, 0.2, 0.1, 0.02, true);        // burning eyes
+                    st(Material.POLISHED_BLACKSTONE, s * 0.28, 3.6, 0, 0.14, 0.5, 0.14, 0, 0, -25 * s, false); // horns
+                }
+                st(Material.MAGMA_BLOCK, 0, 2.3, 0.36, 0.3, 0.55, 0.03, true);                     // a glowing crack in the chest
+                st(Material.CRYING_OBSIDIAN, 0.28, 2.1, 0.36, 0.12, 0.35, 0.03, true);
+                st(Material.CRYING_OBSIDIAN, -0.3, 2.45, 0.36, 0.1, 0.3, 0.03, true);
+            } else {
+                st(Material.GOLD_BLOCK, 0, 3.42, 0, 0.82, 0.1, 0.82, true);                          // a circlet
+                for (int s = -1; s <= 1; s += 2) {
+                    st(Material.WHITE_CONCRETE, s * 0.19, 3.05, 0.395, 0.22, 0.15, 0.02, true);
+                    st(Material.GREEN_CONCRETE, s * 0.19, 3.05, 0.41, 0.1, 0.1, 0.02, false);
+                    st(Material.BLACK_CONCRETE, s * 0.19, 3.05, 0.42, 0.04, 0.06, 0.02, false);
+                }
+                // the great eye on the chest
+                st(Material.WHITE_CONCRETE, 0, 2.3, 0.36, 0.55, 0.32, 0.03, true);
+                st(Material.GREEN_CONCRETE, 0, 2.3, 0.38, 0.22, 0.22, 0.03, false);
+                st(Material.BLACK_CONCRETE, 0, 2.3, 0.4, 0.09, 0.14, 0.03, false);
+            }
+
+            // the halo: whole for the Seraph, broken for the Fallen Angel
+            int ring = 12;
+            for (int i = 0; i < ring; i++) {
+                if (fallen && i > 6) continue;
+                ModelPart h = new ModelPart();
+                h.kind = PartKind.HALO;
+                h.mat = Material.GOLD_BLOCK;
+                h.bright = !fallen;
+                h.haloAngle = (float) (2 * Math.PI * i / ring);
+                h.haloRadius = 0.9f;
+                h.haloY = 3.95f;
+                parts.add(h);
+            }
+            if (fallen) { // pieces of the halo falling away
+                st(Material.GOLD_BLOCK, 0.7, 3.3, -0.5, 0.2, 0.2, 0.2, 20, 30, 10, false);
+                st(Material.GOLD_BLOCK, -0.8, 2.9, -0.2, 0.18, 0.18, 0.18, 35, 10, 40, false);
+                st(Material.GOLD_BLOCK, 0.2, 2.6, -0.8, 0.16, 0.16, 0.16, 10, 50, 20, false);
+            }
+
+            // three pairs of wings: {root height, start angle, end angle, longest feather, flap direction, depth}
+            double[][] pairs = {{2.75, 50, 85, 2.6, 1, -0.30}, {2.45, -5, 35, 3.6, 1, -0.40}, {2.10, -35, -70, 2.6, -1, -0.50}};
+            for (int pi = 0; pi < pairs.length; pi++) {
+                double[] pr = pairs[pi];
+                for (int side = -1; side <= 1; side += 2) {
+                    for (int f = 0; f < 5; f++) {
+                        if (fallen && (f + pi * 2 + (side > 0 ? 1 : 0)) % 4 == 3) continue;   // tattered: feathers missing
+                        double len = pr[3] * (0.65 + 0.35 * (1 - Math.abs(f - 2) / 2.0)) * (fallen ? 0.8 + 0.1 * ((f + pi) % 3) : 1.0);
+                        ModelPart w = new ModelPart();
+                        w.kind = PartKind.FEATHER;
+                        w.mat = fallen ? (f % 2 == 0 ? Material.BLACK_CONCRETE : Material.COAL_BLOCK)
+                                : (f % 2 == 0 ? Material.BONE_BLOCK : Material.WHITE_WOOL);
+                        w.side = side;
+                        w.rootY = (float) pr[0];
+                        w.theta = (float) (pr[1] + (pr[2] - pr[1]) * f / 4.0);
+                        w.len = (float) len;
+                        w.flapDir = (float) pr[4];
+                        w.zOff = (float) pr[5];
+                        parts.add(w);
+                        if (f == 2) { // eyes along the middle feather
+                            double[] spots = fallen ? new double[]{0.6} : new double[]{0.5, 0.8};
+                            for (double along : spots) {
+                                for (int layer = 0; layer < 2; layer++) {
+                                    ModelPart e = new ModelPart();
+                                    e.kind = PartKind.WING_EYE;
+                                    e.side = side;
+                                    e.rootY = w.rootY;
+                                    e.theta = w.theta;
+                                    e.len = w.len;
+                                    e.flapDir = w.flapDir;
+                                    e.zOff = w.zOff;
+                                    e.along = (float) along;
+                                    e.bright = layer == 0;
+                                    e.mat = layer == 0 ? (fallen ? Material.RED_CONCRETE : Material.WHITE_CONCRETE) : Material.BLACK_CONCRETE;
+                                    float size = layer == 0 ? 0.16f : 0.07f;
+                                    e.sx = size; e.sy = size; e.sz = layer == 0 ? 0.04f : 0.05f;
+                                    parts.add(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        void update(int ticks) {
+            if (!boss.isValid()) return;
+            Location base = boss.getLocation();
+            boolean moved = lastBase == null || lastBase.getWorld() != base.getWorld() || lastBase.distanceSquared(base) > 0.0004;
+            lastBase = base.clone();
+            Quaternionf yawQ = new Quaternionf().rotateY((float) -Math.toRadians(base.getYaw()));
+            double flap = Math.sin(ticks * 0.12) * Math.toRadians(fallen ? 14 : 10);
+            float bob = (float) (Math.sin(ticks * 0.1) * 0.08);
+
+            for (int i = 0; i < parts.size(); i++) {
+                ModelPart p = parts.get(i);
+                BlockDisplay d = displays.get(i);
+                if (!d.isValid()) continue;
+                Vector3f local;
+                Quaternionf rot;
+                Vector3f scale;
+                switch (p.kind) {
+                    case FEATHER, WING_EYE -> {
+                        double a = Math.toRadians(p.theta) + flap * p.flapDir;
+                        double dx = p.side * Math.cos(a);
+                        double dy = Math.sin(a);
+                        Vector3f root = new Vector3f(p.side * 0.55f, p.rootY, p.zOff);
+                        if (p.kind == PartKind.FEATHER) {
+                            local = new Vector3f(root).add((float) (dx * p.len / 2), (float) (dy * p.len / 2), 0f);
+                            rot = new Quaternionf().rotateZ((float) Math.atan2(-dx, dy));
+                            scale = new Vector3f(0.34f, p.len, 0.07f);
+                        } else {
+                            local = new Vector3f(root).add((float) (dx * p.len * p.along), (float) (dy * p.len * p.along), 0.05f);
+                            rot = new Quaternionf();
+                            scale = new Vector3f(p.sx, p.sy, p.sz);
+                        }
+                    }
+                    case HALO -> {
+                        double a = p.haloAngle + ticks * 0.05;
+                        local = new Vector3f((float) (Math.cos(a) * p.haloRadius), p.haloY, (float) (Math.sin(a) * p.haloRadius));
+                        rot = new Quaternionf().rotateY((float) -a);
+                        scale = new Vector3f(0.24f, 0.12f, 0.24f);
+                    }
+                    default -> {
+                        local = new Vector3f(p.cx, p.cy, p.cz);
+                        rot = new Quaternionf().rotationZYX((float) Math.toRadians(p.rz), (float) Math.toRadians(p.ry),
+                                (float) Math.toRadians(p.rx));
+                        scale = new Vector3f(p.sx, p.sy, p.sz);
+                    }
+                }
+                local.y += bob;
+                Quaternionf finalRot = new Quaternionf(yawQ).mul(rot);
+                Vector3f offset = new Vector3f(local).rotate(yawQ);
+                if (moved) d.teleport(base);
+                setTransform(d, blockTransform(offset, finalRot, scale), 4);
+            }
+        }
+    }
+
     // ---------------- Wrath tentacles ----------------
 
     private boolean tentacleCanAffect(Entity e, Player caster) {
@@ -3248,6 +3605,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             Tentacle t = new Tentacle();
             t.root = pl.clone().add(Math.cos(a) * 4, 0, Math.sin(a) * 4);
             t.phase = rnd.nextDouble(2 * Math.PI);
+            t.chain = createChain(t.root, 9, TENTACLE_MATS, Material.MAGMA_BLOCK);
             list.add(t);
         }
         w.playSound(pl, Sound.ENTITY_WARDEN_DIG, 1.5f, 0.7f);
@@ -3262,6 +3620,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                         if (t.target != null && t.target.isValid()) {
                             t.target.setVelocity(new Vector(0, 0.7, 0)); // flung into the air when released
                         }
+                        removeChain(t.chain);
                     }
                     cancel();
                     return;
@@ -3295,6 +3654,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 Vector away = p.getLocation().toVector().subtract(best.getLocation().toVector()).setY(0);
                 if (away.lengthSquared() < 0.01) away = new Vector(1, 0, 0);
                 t.root = best.getLocation().clone().add(away.normalize().multiply(1.5)); // it bursts up beside its prey
+                moveChain(t.chain, t.root);
                 t.born = ticks;
                 w.playSound(best.getLocation(), Sound.ENTITY_WARDEN_TENDRIL_CLICKS, 1.5f, 0.6f);
             }
@@ -3332,8 +3692,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         else perp = new Vector(1, 0, 0);
         Vector ctrl = r.clone().add(tipV).multiply(0.5).add(new Vector(0, 2.2 * growth, 0))
                 .add(perp.multiply(Math.sin(ticks * 0.35) * 0.9 * growth));
-        drawCurve(w, r, ctrl, tipV, 14, new Particle.DustOptions(Color.fromRGB(115, 10, 28), 2.0f),
-                new Particle.DustOptions(Color.fromRGB(205, 45, 65), 1.5f), 2, 0.07);
+        updateChain(t.chain, r, ctrl, tipV, 0.55 * growth + 0.05, 0.2 * growth + 0.05, 2);
         w.spawnParticle(Particle.SOUL_FIRE_FLAME, tipV.toLocation(w), 2, 0.1, 0.1, 0.1, 0.01);
     }
 
@@ -3369,6 +3728,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         final Vector rootVec = target.toVector().add(horiz.normalize().multiply(8)); // it rises beyond the target...
         rootVec.setY(target.getY());
         w.playSound(target, Sound.ENTITY_WARDEN_EMERGE, 2.0f, 0.5f);
+        final Chain chain = createChain(rootVec.toLocation(w), 16, GREAT_TENTACLE_MATS, Material.MAGMA_BLOCK);
 
         Particle.DustOptions body = new Particle.DustOptions(Color.fromRGB(105, 8, 24), 3.2f);
         Particle.DustOptions accent = new Particle.DustOptions(Color.fromRGB(215, 50, 70), 2.4f);
@@ -3383,7 +3743,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 double height = ticks <= 24 ? 14.0 * ticks / 24.0 : Math.max(0.0, 14.0 * (1 - (ticks - 24) / 8.0));
                 Vector tip = target.toVector().add(new Vector(0, height, 0));
                 Vector ctrl = rootVec.clone().add(tip).multiply(0.5).add(new Vector(0, 6.0 * Math.min(1.0, ticks / 24.0), 0));
-                drawCurve(w, rootVec, ctrl, tip, 24, body, accent, 5, 0.35);
+                updateChain(chain, rootVec, ctrl, tip, 1.5, 0.55, 2);
                 w.spawnParticle(Particle.SOUL_FIRE_FLAME, tip.toLocation(w), 8, 0.3, 0.3, 0.3, 0.02);
                 if (ticks <= 24 && ticks % 4 == 0) {
                     w.spawnParticle(Particle.CLOUD, rootVec.toLocation(w), 6, 0.8, 0.1, 0.8, 0.02);
@@ -3391,6 +3751,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 if (ticks >= 32) {
                     cancel();
                     greatTentacleSmash(p, target);
+                    getServer().getScheduler().runTaskLater(WrathPlugin.this, () -> removeChain(chain), 14L);
                 }
             }
         }.runTaskTimer(this, 0L, 2L);
@@ -3406,6 +3767,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         if (ground.getMaterial().isAir()) ground = Material.STONE.createBlockData();
         final BlockData groundData = ground;
         Set<UUID> struck = new HashSet<>();
+        List<BlockDisplay> debris = new ArrayList<>();
+        for (int i = 0; i < 24; i++) debris.add(spawnBlockDisplay(impact, groundData.getMaterial(), false));
         Particle.DustOptions red = new Particle.DustOptions(Color.fromRGB(210, 35, 45), 1.6f);
 
         // The wave rolls outward one block per tick until it reaches 15 blocks
@@ -3415,6 +3778,13 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             @Override
             public void run() {
                 r += 1.0;
+                for (int i = 0; i < debris.size(); i++) { // a ring of torn-up ground rides the wave
+                    double a = 2 * Math.PI * i / debris.size();
+                    setTransform(debris.get(i), blockTransform(new Vector3f((float) (Math.cos(a) * r),
+                            (float) (0.5 + 0.6 * Math.sin(r * 0.6)), (float) (Math.sin(a) * r)),
+                            new Quaternionf().rotateXYZ((float) (r * 0.3 + i), (float) (i * 0.7), (float) (r * 0.2)),
+                            new Vector3f(0.9f, 0.9f, 0.9f)), 1);
+                }
                 int points = Math.max(24, (int) (2 * Math.PI * r * 1.3));
                 for (int i = 0; i < points; i++) {
                     double a = 2 * Math.PI * i / points;
@@ -3438,7 +3808,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     push.setY(0.9);
                     le.setVelocity(push);
                 }
-                if (r >= GREAT_TENTACLE_RADIUS) cancel();
+                if (r >= GREAT_TENTACLE_RADIUS) {
+                    debris.forEach(b -> killDisplay(b));
+                    cancel();
+                }
             }
         }.runTaskTimer(this, 0L, 1L);
     }
@@ -3631,6 +4004,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         boss.setHealth(FALLEN_HEALTH);
         boss.getPersistentDataContainer().set(fallenKey, PersistentDataType.STRING, "boss");
         fallenBoss = boss;
+        final AngelModel model = new AngelModel(boss, true);
 
         w.strikeLightningEffect(loc);
         w.playSound(loc, Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.5f);
@@ -3650,13 +4024,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             public void run() {
                 if (!boss.isValid() || boss.isDead()) {
                     bar.removeAll();
+                    model.remove();
                     if (fallenBoss == boss) fallenBoss = null;
                     cancel();
                     return;
                 }
                 ticks += 4;
                 Location bl = boss.getLocation();
-                drawAngel(boss, ticks, true);
+                model.update(ticks);
 
                 double max = boss.getMaxHealth();
                 bar.setProgress(Math.max(0.0, Math.min(1.0, boss.getHealth() / max)));
@@ -5818,6 +6193,11 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         world.playSound(origin, Sound.ENTITY_GENERIC_SPLASH, 1.5f, 0.7f);
         Particle.DustOptions blue = new Particle.DustOptions(Color.fromRGB(40, 120, 255), 1.8f);
         Set<UUID> alreadyHit = new HashSet<>();
+        List<BlockDisplay> waveBlocks = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            waveBlocks.add(spawnBlockDisplay(origin, Material.LIGHT_BLUE_STAINED_GLASS, false));
+            waveBlocks.add(spawnBlockDisplay(origin, Material.WHITE_STAINED_GLASS, false));
+        }
 
         new BukkitRunnable() {
             double dist = 2.0;
@@ -5825,14 +6205,27 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             @Override
             public void run() {
                 if (dist > WAVE_RANGE || !player.isOnline()) {
+                    waveBlocks.forEach(b -> killDisplay(b));
                     cancel();
                     return;
                 }
                 Location center = origin.clone().add(forward.clone().multiply(dist));
                 // Stop when the wave hits a wall
                 if (center.getBlock().getType().isSolid() && center.clone().add(0, 1, 0).getBlock().getType().isSolid()) {
+                    waveBlocks.forEach(b -> killDisplay(b));
                     cancel();
                     return;
+                }
+
+                // The wave is a wall of water-blue blocks with a foam crest, rolling forward
+                Vector shift = center.toVector().subtract(origin.toVector());
+                for (int i = 0; i < 7; i++) {
+                    Vector spot = shift.clone().add(side.clone().multiply(i - 3));
+                    float bob = (float) (Math.sin(dist * 0.9 + i) * 0.25);
+                    setTransform(waveBlocks.get(i * 2), blockTransform(new Vector3f((float) spot.getX(),
+                            1.1f + bob, (float) spot.getZ()), new Quaternionf(), new Vector3f(1.0f, 2.2f, 1.0f)), 1);
+                    setTransform(waveBlocks.get(i * 2 + 1), blockTransform(new Vector3f((float) spot.getX(),
+                            2.35f + bob, (float) spot.getZ()), new Quaternionf(), new Vector3f(1.0f, 0.45f, 1.0f)), 1);
                 }
 
                 // Draw the wave front
@@ -5896,6 +6289,18 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
 
         world.playSound(center, Sound.BLOCK_BEACON_ACTIVATE, 1.5f, 1.2f);
+        List<BlockDisplay> pillarBlocks = new ArrayList<>();
+        for (Location base : pillars) {
+            Location mid = base.clone().add(0, PILLAR_HEIGHT / 2.0, 0);
+            BlockDisplay shell = spawnBlockDisplay(mid, Material.LIGHT_BLUE_STAINED_GLASS, true);
+            setTransform(shell, blockTransform(new Vector3f(), new Quaternionf().rotateY((float) Math.PI / 4),
+                    new Vector3f((float) (PILLAR_RADIUS * 1.3), (float) PILLAR_HEIGHT, (float) (PILLAR_RADIUS * 1.3))), 2);
+            BlockDisplay core = spawnBlockDisplay(mid, Material.WHITE_CONCRETE, true);
+            setTransform(core, blockTransform(new Vector3f(), new Quaternionf().rotateY((float) Math.PI / 4),
+                    new Vector3f(0.5f, (float) PILLAR_HEIGHT, 0.5f)), 2);
+            pillarBlocks.add(shell);
+            pillarBlocks.add(core);
+        }
         Particle.DustOptions cyan = new Particle.DustOptions(Color.fromRGB(80, 220, 255), 1.6f);
 
         new BukkitRunnable() {
@@ -5904,6 +6309,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             @Override
             public void run() {
                 if (!player.isOnline() || ticks >= PILLAR_DURATION_TICKS) {
+                    pillarBlocks.forEach(b -> killDisplay(b));
                     cancel();
                     return;
                 }
@@ -5988,6 +6394,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             Location point = eye.clone().add(dir.clone().multiply(d));
             world.spawnParticle(Particle.DUST, point, 6, 0.3, 0.3, 0.3, 0, gold);
         }
+        blockBeam(eye.clone().add(dir.clone().multiply(1.5)), dir, Math.max(1.0, length - 1.5), Material.GOLD_BLOCK, 1.1f, 12);
         world.playSound(eye, Sound.ENTITY_WARDEN_SONIC_BOOM, 1.0f, 1.4f);
     }
 
@@ -6430,6 +6837,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             player.getWorld().spawnParticle(Particle.DUST, point, 1, 0, 0, 0, 0, red);
         }
 
+        blockBeam(eye.clone().add(dir.clone().multiply(1.0)), dir, Math.max(1.0, length - 1.0), Material.RED_CONCRETE, 0.3f, 8);
         player.getWorld().playSound(eye, Sound.ENTITY_BLAZE_SHOOT, 1.0f, 0.7f);
     }
 
@@ -6440,6 +6848,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         BukkitTask existing = rings.remove(id);
         if (existing != null) {
             existing.cancel();
+            removeRingBlocks(id);
             player.sendMessage(Component.text("The ring fades.", NamedTextColor.GRAY));
             return;
         }
@@ -6454,6 +6863,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
         player.getWorld().playSound(player.getLocation(), Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.5f);
         Particle.DustOptions red = new Particle.DustOptions(Color.RED, 1.5f);
+        List<BlockDisplay> ringList = new ArrayList<>();
+        for (int i = 0; i < 16; i++) ringList.add(spawnBlockDisplay(player.getLocation(), Material.RED_NETHER_BRICKS, true));
+        ringBlocks.put(id, ringList);
 
         BukkitTask task = new BukkitRunnable() {
             int ticks = 0;
@@ -6464,11 +6876,26 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                         || !isWrath(player.getInventory().getItemInMainHand())
                         || ticks >= RING_DURATION_TICKS) {
                     rings.remove(id);
+                    removeRingBlocks(id);
                     cancel();
                     return;
                 }
 
                 Location center = player.getLocation();
+
+                // The ring is a circle of orbiting blocks that follows the player
+                List<BlockDisplay> blocks = ringBlocks.get(id);
+                if (blocks != null) {
+                    double orbit = ticks * 0.15;
+                    for (int i = 0; i < blocks.size(); i++) {
+                        double a = orbit + 2 * Math.PI * i / blocks.size();
+                        BlockDisplay b = blocks.get(i);
+                        b.teleport(center);
+                        setTransform(b, blockTransform(new Vector3f((float) (Math.cos(a) * RING_RADIUS),
+                                (float) (0.9 + 0.25 * Math.sin(ticks * 0.2 + i)), (float) (Math.sin(a) * RING_RADIUS)),
+                                new Quaternionf().rotateY((float) -a), new Vector3f(0.45f, 0.45f, 0.45f)), 2);
+                    }
+                }
 
                 // Draw a spinning ring that follows the player
                 double spin = ticks * 0.15;
