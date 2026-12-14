@@ -2819,7 +2819,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         st.entity = seraph;
         st.bar = bar;
         seraphs.put(id, st);
-        st.model = new AngelModel(seraph, false);
+        st.model = new AngelModel(seraph, false, !gift, !gift, 10.0);
 
         w.strikeLightningEffect(spot);
         w.playSound(spot, Sound.BLOCK_BELL_RESONATE, 2.0f, 0.6f);
@@ -2848,7 +2848,10 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     return;
                 }
                 ticks += 4;
-                if (state.model != null) state.model.update(ticks);
+                if (state.model != null) {
+                    state.model.movement(o, ticks);
+                    state.model.update(ticks);
+                }
 
                 if (state.mode.equals("GIFT")) {
                     tickSeraphGift(state, o, seraph);
@@ -3254,8 +3257,20 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // A display's own yaw and pitch would turn everything drawn on it, so they are always kept at zero
+    private Location flat(Location l) {
+        Location f = l.clone();
+        f.setYaw(0f);
+        f.setPitch(0f);
+        return f;
+    }
+
+    private void moveDisplay(Display d, Location to) {
+        d.teleport(flat(to));
+    }
+
     private BlockDisplay spawnBlockDisplay(Location at, Material material, boolean bright) {
-        BlockDisplay d = at.getWorld().spawn(at, BlockDisplay.class, bd -> {
+        BlockDisplay d = at.getWorld().spawn(flat(at), BlockDisplay.class, bd -> {
             bd.setBlock(material.createBlockData());
             bd.setPersistent(false);
             bd.setDisplayWidth(24f);
@@ -3302,7 +3317,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
     private void moveChain(Chain c, Location newOrigin) {
         if (c == null) return;
         c.origin = newOrigin.clone();
-        for (BlockDisplay d : c.parts) d.teleport(newOrigin);
+        for (BlockDisplay d : c.parts) moveDisplay(d, newOrigin);
     }
 
     private void removeChain(Chain c) {
@@ -3351,7 +3366,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
 
     // ---------------- Seraph and Fallen Angel models ----------------
 
-    private enum PartKind { STATIC, FEATHER, WING_EYE, HALO }
+    private enum PartKind { STATIC, FEATHER, WING_EYE, HALO, LIMB }
 
     private static class ModelPart {
         PartKind kind = PartKind.STATIC;
@@ -3361,19 +3376,38 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         int side;                                          // wings: -1 left, +1 right
         float rootY, zOff, theta, len, flapDir, along;     // wings
         float haloAngle, haloRadius, haloY;                // halo
+        float px, py, pz, limbLen, limbAt, baseAngle, swing, phaseSign;   // arms and legs hang from a pivot and swing
+        boolean arm;
     }
 
-    // A blocky, mob-like body with a halo and layered wings, all made of real blocks
+    // A blocky, mob-like body with a halo, swinging arms and legs, and layered wings, all made of real blocks.
+    // It hovers low over the ground, and every so often lands, folds its wings and walks.
     private class AngelModel {
         final LivingEntity boss;
         final boolean fallen;
+        final boolean hostile;        // walks up and strikes
+        final boolean aiWanted;       // turn the ghast's own flying AI off while walking
+        final double meleeDamage;
+        final double stopDistance;
         final List<ModelPart> parts = new ArrayList<>();
         final List<BlockDisplay> displays = new ArrayList<>();
         Location lastBase;
+        boolean walking = false;
+        boolean walkMoving = false;
+        int modeUntil;
+        int attackCd = 0;
+        int slam = 0;
+        double walkPhase = 0;
+        double fold = 0;
 
-        AngelModel(LivingEntity boss, boolean fallen) {
+        AngelModel(LivingEntity boss, boolean fallen, boolean hostile, boolean aiWanted, double meleeDamage) {
             this.boss = boss;
             this.fallen = fallen;
+            this.hostile = hostile;
+            this.aiWanted = aiWanted;
+            this.meleeDamage = meleeDamage;
+            this.stopDistance = hostile ? 2.4 : 6.0;
+            this.modeUntil = java.util.concurrent.ThreadLocalRandom.current().nextInt(60, 140);
             buildParts();
             Location base = boss.getLocation();
             for (ModelPart p : parts) displays.add(spawnBlockDisplay(base, p.mat, p.bright));
@@ -3400,23 +3434,41 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             st(m, cx, cy, cz, sx, sy, sz, 0, 0, 0, bright);
         }
 
+        // A box that hangs from a pivot and swings forward and back (an arm, a leg, a hand, a foot)
+        private void limb(Material m, double px, double py, double pz, double len, double at,
+                          double sx, double sy, double sz, double baseAngle, double swing, double phaseSign, boolean arm) {
+            ModelPart p = new ModelPart();
+            p.kind = PartKind.LIMB;
+            p.mat = m;
+            p.px = (float) px; p.py = (float) py; p.pz = (float) pz;
+            p.limbLen = (float) len; p.limbAt = (float) at;
+            p.sx = (float) sx; p.sy = (float) sy; p.sz = (float) sz;
+            p.baseAngle = (float) baseAngle; p.swing = (float) swing; p.phaseSign = (float) phaseSign;
+            p.arm = arm;
+            parts.add(p);
+        }
+
         private void buildParts() {
             Material robe = fallen ? Material.BLACK_CONCRETE : Material.WHITE_CONCRETE;
             Material body = fallen ? Material.COAL_BLOCK : Material.QUARTZ_BLOCK;
             Material head = fallen ? Material.POLISHED_BLACKSTONE : Material.QUARTZ_BLOCK;
             Material trim = fallen ? Material.CRYING_OBSIDIAN : Material.GOLD_BLOCK;
             Material hand = fallen ? Material.POLISHED_BLACKSTONE : Material.SMOOTH_QUARTZ;
+            Material leg = fallen ? Material.BLACKSTONE : Material.WHITE_CONCRETE;
+            Material foot = fallen ? Material.POLISHED_BLACKSTONE : Material.GOLD_BLOCK;
 
             // robe, torso and sash
-            st(robe, 0, 0.85, 0, 1.6, 0.85, 1.05, false);
-            st(robe, fallen ? 0.12 : 0, 1.55, 0, 1.3, 0.6, 0.9, 0, 0, fallen ? 5 : 0, false);
+            st(robe, 0, 1.3, 0, 1.5, 0.7, 1.0, false);
+            st(robe, fallen ? 0.12 : 0, 1.72, 0, 1.3, 0.4, 0.9, 0, 0, fallen ? 5 : 0, false);
             st(body, 0, 2.25, 0, 1.05, 0.85, 0.7, false);
             st(trim, 0, 1.9, 0, 1.1, 0.16, 0.75, true);
 
-            // arms and hands
+            // legs and feet, arms and hands: they swing when it walks
             for (int s = -1; s <= 1; s += 2) {
-                st(body, s * 0.72, 2.2, 0.12, 0.3, 0.85, 0.3, -25, 0, 0, false);
-                st(hand, s * 0.72, 1.7, 0.42, 0.28, 0.28, 0.28, false);
+                limb(leg, s * 0.28, 0.95, 0, 0.95, 0.5, 0.34, 0.95, 0.34, 8, 35, s, false);
+                limb(foot, s * 0.28, 0.95, 0, 0.95, 1.0, 0.36, 0.14, 0.5, 8, 35, s, false);
+                limb(body, s * 0.72, 2.6, 0.1, 0.85, 0.5, 0.3, 0.85, 0.3, -25, 30, -s, true);
+                limb(hand, s * 0.72, 2.6, 0.1, 0.85, 1.0, 0.28, 0.28, 0.28, -25, 30, -s, true);
             }
 
             // head and face
@@ -3506,14 +3558,82 @@ public class WrathPlugin extends JavaPlugin implements Listener {
             }
         }
 
+        private double groundBelow(Location loc) {
+            RayTraceResult r = loc.getWorld().rayTraceBlocks(loc.clone().add(0, 2, 0), new Vector(0, -1, 0), 40,
+                    FluidCollisionMode.NEVER, true);
+            return r == null ? loc.getY() : r.getHitPosition().getY();
+        }
+
+        private boolean roomAt(Location loc) {
+            for (int y = 0; y <= 3; y++) {
+                if (!loc.clone().add(0, y, 0).getBlock().isPassable()) return false;
+            }
+            return true;
+        }
+
+        // Keeps it close to the ground, and every so often has it land, fold its wings and walk toward its target
+        void movement(LivingEntity target, int ticks) {
+            if (!boss.isValid()) return;
+            java.util.concurrent.ThreadLocalRandom rnd = java.util.concurrent.ThreadLocalRandom.current();
+            if (ticks >= modeUntil) {
+                walking = !walking;
+                modeUntil = ticks + (walking ? rnd.nextInt(100, 161) : rnd.nextInt(160, 261));
+                if (aiWanted) boss.setAI(!walking);
+            }
+
+            Location loc = boss.getLocation();
+            double wantY = groundBelow(loc) + (walking ? 0.0 : 1.2);
+            double dy = wantY - loc.getY();
+            Location next = loc.clone();
+            boolean changed = false;
+            if (Math.abs(dy) > 0.05) {
+                next.add(0, Math.max(-0.7, Math.min(0.5, dy * 0.5)), 0);
+                changed = true;
+            }
+
+            walkMoving = false;
+            if (walking && target != null && target.getWorld().equals(loc.getWorld())) {
+                Vector to = target.getLocation().toVector().subtract(loc.toVector()).setY(0);
+                double dist = to.length();
+                if (dist > 0.01) {
+                    to.normalize();
+                    next.setDirection(to);
+                    next.setPitch(0f);
+                    changed = true;
+                    if (dist > stopDistance) {
+                        Location ahead = next.clone().add(to.clone().multiply(Math.min(0.8, dist - stopDistance)));
+                        if (roomAt(ahead)) {
+                            next = ahead;
+                            walkMoving = true;
+                        }
+                    }
+                    if (hostile && attackCd <= 0 && dist <= stopDistance + 1.6) {   // a heavy blow when it reaches you
+                        attackCd = 6;
+                        slam = 2;
+                        target.damage(meleeDamage, boss);
+                        target.setVelocity(to.clone().multiply(0.9).setY(0.45));
+                        boss.getWorld().playSound(loc, Sound.ENTITY_IRON_GOLEM_ATTACK, 1.2f, 0.6f);
+                        boss.getWorld().spawnParticle(Particle.CRIT, target.getLocation().add(0, 1, 0), 12, 0.3, 0.4, 0.3, 0.2);
+                    }
+                }
+            }
+            if (changed) boss.teleport(next);
+            if (walkMoving && ticks % 8 == 0) boss.getWorld().playSound(loc, Sound.ENTITY_WARDEN_STEP, 1.0f, 0.8f);
+            if (attackCd > 0) attackCd--;
+            if (slam > 0) slam--;
+        }
+
         void update(int ticks) {
             if (!boss.isValid()) return;
             Location base = boss.getLocation();
             boolean moved = lastBase == null || lastBase.getWorld() != base.getWorld() || lastBase.distanceSquared(base) > 0.0004;
             lastBase = base.clone();
             Quaternionf yawQ = new Quaternionf().rotateY((float) -Math.toRadians(base.getYaw()));
-            double flap = Math.sin(ticks * 0.12) * Math.toRadians(fallen ? 14 : 10);
-            float bob = (float) (Math.sin(ticks * 0.1) * 0.08);
+            if (walkMoving) walkPhase += 0.9;
+            fold += ((walking ? 1.0 : 0.0) - fold) * 0.35;
+            double flap = Math.sin(ticks * 0.12) * Math.toRadians(fallen ? 14 : 10) * (1 - 0.8 * fold);
+            double step = walking ? Math.sin(walkPhase) : Math.sin(ticks * 0.1) * 0.12;
+            float bob = walking ? (float) (Math.abs(Math.sin(walkPhase)) * 0.1) : (float) (Math.sin(ticks * 0.1) * 0.08);
 
             for (int i = 0; i < parts.size(); i++) {
                 ModelPart p = parts.get(i);
@@ -3524,7 +3644,9 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 Vector3f scale;
                 switch (p.kind) {
                     case FEATHER, WING_EYE -> {
-                        double a = Math.toRadians(p.theta) + flap * p.flapDir;
+                        double rest = Math.toRadians(p.theta) + flap * p.flapDir;
+                        double foldTo = Math.toRadians(p.flapDir < 0 ? -80 : 80);   // folded: upper wings up, lower ones down
+                        double a = rest + (foldTo - rest) * fold;
                         double dx = p.side * Math.cos(a);
                         double dy = Math.sin(a);
                         Vector3f root = new Vector3f(p.side * 0.55f, p.rootY, p.zOff);
@@ -3544,6 +3666,14 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                         rot = new Quaternionf().rotateY((float) -a);
                         scale = new Vector3f(0.24f, 0.12f, 0.24f);
                     }
+                    case LIMB -> {
+                        double a = Math.toRadians(p.baseAngle) + Math.toRadians(p.swing) * step * p.phaseSign;
+                        if (p.arm && slam > 0) a = Math.toRadians(-110);               // arms raised for a blow
+                        double reach = p.limbLen * p.limbAt;
+                        local = new Vector3f(p.px, p.py - (float) (reach * Math.cos(a)), p.pz - (float) (reach * Math.sin(a)));
+                        rot = new Quaternionf().rotateX((float) a);
+                        scale = new Vector3f(p.sx, p.sy, p.sz);
+                    }
                     default -> {
                         local = new Vector3f(p.cx, p.cy, p.cz);
                         rot = new Quaternionf().rotationZYX((float) Math.toRadians(p.rz), (float) Math.toRadians(p.ry),
@@ -3554,7 +3684,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 local.y += bob;
                 Quaternionf finalRot = new Quaternionf(yawQ).mul(rot);
                 Vector3f offset = new Vector3f(local).rotate(yawQ);
-                if (moved) d.teleport(base);
+                if (moved) moveDisplay(d, base);
                 setTransform(d, blockTransform(offset, finalRot, scale), 4);
             }
         }
@@ -4004,7 +4134,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
         boss.setHealth(FALLEN_HEALTH);
         boss.getPersistentDataContainer().set(fallenKey, PersistentDataType.STRING, "boss");
         fallenBoss = boss;
-        final AngelModel model = new AngelModel(boss, true);
+        final AngelModel model = new AngelModel(boss, true, true, true, 12.0);
 
         w.strikeLightningEffect(loc);
         w.playSound(loc, Sound.ENTITY_WITHER_SPAWN, 2.0f, 0.5f);
@@ -4031,7 +4161,6 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                 }
                 ticks += 4;
                 Location bl = boss.getLocation();
-                model.update(ticks);
 
                 double max = boss.getMaxHealth();
                 bar.setProgress(Math.max(0.0, Math.min(1.0, boss.getHealth() / max)));
@@ -4040,6 +4169,8 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     else bar.removePlayer(p);
                 }
                 Player target = nearestPlayerTo(bl, 60);
+                model.movement(target, ticks);
+                model.update(ticks);
                 if (boss instanceof Mob m && target != null && m.getTarget() == null) m.setTarget(target);
 
                 if (!phaseTwo && boss.getHealth() <= max / 2) {
@@ -6890,7 +7021,7 @@ public class WrathPlugin extends JavaPlugin implements Listener {
                     for (int i = 0; i < blocks.size(); i++) {
                         double a = orbit + 2 * Math.PI * i / blocks.size();
                         BlockDisplay b = blocks.get(i);
-                        b.teleport(center);
+                        moveDisplay(b, center);
                         setTransform(b, blockTransform(new Vector3f((float) (Math.cos(a) * RING_RADIUS),
                                 (float) (0.9 + 0.25 * Math.sin(ticks * 0.2 + i)), (float) (Math.sin(a) * RING_RADIUS)),
                                 new Quaternionf().rotateY((float) -a), new Vector3f(0.45f, 0.45f, 0.45f)), 2);
